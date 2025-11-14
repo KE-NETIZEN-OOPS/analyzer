@@ -125,6 +125,17 @@ impl PostgresClient {
         let transactions_fetched = portfolio_result.transactions_fetched as i32;
         let was_transaction_limit_hit = portfolio_result.was_transaction_limit_hit;
 
+        // Extract copy-trading metrics
+        let expectancy_percentage = portfolio_result.expectancy_percentage.to_string().parse::<f64>().unwrap_or(0.0);
+        let median_loss_percentage = portfolio_result.median_loss_percentage.to_string().parse::<f64>().unwrap_or(0.0);
+        let skill_pnl_ratio = portfolio_result.skill_pnl_ratio.to_string().parse::<f64>().unwrap_or(0.0);
+        let profitable_tokens_above_20pct = portfolio_result.profitable_tokens_above_20pct as i32;
+        let median_roi_percentage = portfolio_result.median_roi_percentage.to_string().parse::<f64>().unwrap_or(0.0);
+        let avg_win_percentage = portfolio_result.avg_win_percentage.to_string().parse::<f64>().unwrap_or(0.0);
+        let avg_loss_percentage = portfolio_result.avg_loss_percentage.to_string().parse::<f64>().unwrap_or(0.0);
+        let median_profit_usd = portfolio_result.median_profit_usd.to_string().parse::<f64>().unwrap_or(0.0);
+        let top_1_pnl_usd = portfolio_result.top_1_pnl_usd.to_string().parse::<f64>().unwrap_or(0.0);
+
         // Clear existing data for this wallet and chain
         sqlx::query("DELETE FROM pnl_results WHERE wallet_address = $1 AND chain = $2")
             .bind(wallet_address)
@@ -144,8 +155,10 @@ impl PostgresClient {
             INSERT INTO pnl_results
             (wallet_address, chain, total_pnl_usd, realized_pnl_usd, unrealized_pnl_usd, total_trades, win_rate,
              tokens_analyzed, avg_hold_time_minutes, unique_tokens_count, active_days_count, roi_percentage, portfolio_json, analyzed_at, analysis_source, incomplete_trades_count,
-             timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+             timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
+             expectancy_percentage, median_loss_percentage, skill_pnl_ratio, profitable_tokens_above_20pct, median_roi_percentage,
+             avg_win_percentage, avg_loss_percentage, median_profit_usd, top_1_pnl_usd)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
             "#
         )
         .bind(wallet_address)
@@ -168,6 +181,15 @@ impl PostgresClient {
         .bind(transaction_limit_requested)
         .bind(transactions_fetched)
         .bind(was_transaction_limit_hit)
+        .bind(expectancy_percentage)
+        .bind(median_loss_percentage)
+        .bind(skill_pnl_ratio)
+        .bind(profitable_tokens_above_20pct)
+        .bind(median_roi_percentage)
+        .bind(avg_win_percentage)
+        .bind(avg_loss_percentage)
+        .bind(median_profit_usd)
+        .bind(top_1_pnl_usd)
         .execute(&self.pool)
         .await
         .map_err(|e| PersistenceError::Connection(redis::RedisError::from(std::io::Error::new(
@@ -389,7 +411,7 @@ impl PostgresClient {
             return Ok((Vec::new(), 0));
         }
 
-        // Get paginated results - ONLY summary columns, NO portfolio_json
+        // Get paginated results (no portfolio_json - too expensive for list queries)
         // Cast NUMERIC columns to FLOAT8 to avoid type mismatch with Rust f64
         let rows = if let Some(chain) = chain_filter {
             sqlx::query(
@@ -404,7 +426,16 @@ impl PostgresClient {
                        avg_hold_time_minutes::float8 as avg_hold_time_minutes,
                        unique_tokens_count, active_days_count, analyzed_at, is_favorited, is_archived,
                        incomplete_trades_count,
-                       timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit
+                       timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
+                       expectancy_percentage::float8 as expectancy_percentage,
+                       median_loss_percentage::float8 as median_loss_percentage,
+                       skill_pnl_ratio::float8 as skill_pnl_ratio,
+                       profitable_tokens_above_20pct,
+                       median_roi_percentage::float8 as median_roi_percentage,
+                       avg_win_percentage::float8 as avg_win_percentage,
+                       avg_loss_percentage::float8 as avg_loss_percentage,
+                       median_profit_usd::float8 as median_profit_usd,
+                       top_1_pnl_usd::float8 as top_1_pnl_usd
                 FROM pnl_results
                 WHERE chain = $1
                 ORDER BY analyzed_at DESC
@@ -427,7 +458,16 @@ impl PostgresClient {
                        avg_hold_time_minutes::float8 as avg_hold_time_minutes,
                        unique_tokens_count, active_days_count, analyzed_at, is_favorited, is_archived,
                        incomplete_trades_count,
-                       timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit
+                       timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
+                       expectancy_percentage::float8 as expectancy_percentage,
+                       median_loss_percentage::float8 as median_loss_percentage,
+                       skill_pnl_ratio::float8 as skill_pnl_ratio,
+                       profitable_tokens_above_20pct,
+                       median_roi_percentage::float8 as median_roi_percentage,
+                       avg_win_percentage::float8 as avg_win_percentage,
+                       avg_loss_percentage::float8 as avg_loss_percentage,
+                       median_profit_usd::float8 as median_profit_usd,
+                       top_1_pnl_usd::float8 as top_1_pnl_usd
                 FROM pnl_results
                 ORDER BY analyzed_at DESC
                 LIMIT $1 OFFSET $2
@@ -443,9 +483,12 @@ impl PostgresClient {
             )))
         })?;
 
-        // Parse rows directly from database columns - NO JSON deserialization!
+        // Parse rows - token_results will be fetched separately in detail view
         let mut results = Vec::new();
         for row in rows {
+            // No token extraction here - too expensive for list endpoint
+            let token_results = Vec::new();
+
             let result = crate::StoredPortfolioPnLResultSummary {
                 wallet_address: row.get("wallet_address"),
                 chain: row.get("chain"),
@@ -467,6 +510,18 @@ impl PostgresClient {
                 transaction_limit_requested: row.get("transaction_limit_requested"),
                 transactions_fetched: row.get::<Option<i32>, _>("transactions_fetched").unwrap_or(0),
                 was_transaction_limit_hit: row.get::<Option<bool>, _>("was_transaction_limit_hit").unwrap_or(false),
+                // Copy-trading metrics
+                expectancy_percentage: row.get::<Option<f64>, _>("expectancy_percentage").unwrap_or(0.0),
+                median_loss_percentage: row.get::<Option<f64>, _>("median_loss_percentage").unwrap_or(0.0),
+                skill_pnl_ratio: row.get::<Option<f64>, _>("skill_pnl_ratio").unwrap_or(0.0),
+                profitable_tokens_above_20pct: row.get::<Option<i32>, _>("profitable_tokens_above_20pct").map(|v| v as u32).unwrap_or(0),
+                median_roi_percentage: row.get::<Option<f64>, _>("median_roi_percentage").unwrap_or(0.0),
+                avg_win_percentage: row.get::<Option<f64>, _>("avg_win_percentage").unwrap_or(0.0),
+                avg_loss_percentage: row.get::<Option<f64>, _>("avg_loss_percentage").unwrap_or(0.0),
+                median_profit_usd: row.get::<Option<f64>, _>("median_profit_usd").unwrap_or(0.0),
+                top_1_pnl_usd: row.get::<Option<f64>, _>("top_1_pnl_usd").unwrap_or(0.0),
+                // Token-level breakdown for dynamic filtering
+                token_results,
             };
             results.push(result);
         }
