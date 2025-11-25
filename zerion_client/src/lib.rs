@@ -2442,6 +2442,46 @@ impl ZerionClient {
         symbols.contains("SOL") || symbols.contains("WSOL")
     }
 
+    /// Detect Liquidity operations (add/remove) misclassified as "trade" by Zerion API
+    ///
+    /// Pattern:
+    /// - operation_type == "trade"
+    /// - Exactly 2 transfers with opposite directions (one in, one out)
+    /// - Sender of "in" transfer == Recipient of "out" transfer (same pool/market address)
+    /// - This indicates pool interaction (withdrawing liquidity), not a peer-to-peer trade
+    fn is_liquidity_operation_trade(tx: &ZerionTransaction) -> bool {
+        // Must be "trade" operation
+        if tx.attributes.operation_type != "trade" {
+            return false;
+        }
+
+        let transfers = &tx.attributes.transfers;
+
+        // Must have exactly 2 transfers
+        if transfers.len() != 2 {
+            return false;
+        }
+
+        // Must have opposite directions (one in, one out)
+        let has_in = transfers.iter().any(|t| t.direction == "in");
+        let has_out = transfers.iter().any(|t| t.direction == "out");
+        if !has_in || !has_out {
+            return false;
+        }
+
+        // Find the in and out transfers
+        let in_transfer = transfers.iter().find(|t| t.direction == "in");
+        let out_transfer = transfers.iter().find(|t| t.direction == "out");
+
+        if let (Some(in_tx), Some(out_tx)) = (in_transfer, out_transfer) {
+            // Check if sender of "in" equals recipient of "out"
+            // This indicates pool interaction (liquidity add/remove), not a trade
+            !in_tx.sender.is_empty() && in_tx.sender == out_tx.recipient
+        } else {
+            false
+        }
+    }
+
     pub fn convert_to_financial_events(
         &self,
         transactions: &[ZerionTransaction],
@@ -2474,6 +2514,7 @@ impl ZerionClient {
             // RECLASSIFY MISCLASSIFIED TRANSACTIONS
             // Zerion API sometimes misclassifies DeFi operations:
             // - "Add Liquidity" is labeled as "trade" (should be "deposit")
+            // - "Liquidity Operations" are labeled as "trade" with same counterparty (should be "deposit")
             // - "Protocol Interactions" are labeled as "send" (should be "deposit")
             // - "Liquidity Removals" are labeled as "send" with 2 tokens out (should be "deposit")
             // - "Liquidity Additions" are labeled as "receive" with 2 tokens in (should be "deposit")
@@ -2481,6 +2522,12 @@ impl ZerionClient {
                 info!(
                     "🔄 Reclassified tx {} (hash: {}) from 'trade' to 'deposit' (Add Liquidity detected: {} tokens sent to same pool)",
                     tx.id, tx.attributes.hash, tx.attributes.transfers.len()
+                );
+                "deposit"
+            } else if Self::is_liquidity_operation_trade(tx) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'trade' to 'deposit' (Liquidity operation detected: same counterparty for in/out transfers)",
+                    tx.id, tx.attributes.hash
                 );
                 "deposit"
             } else if Self::is_misclassified_protocol_interaction(tx) {
@@ -2910,6 +2957,13 @@ impl ZerionClient {
             if Self::is_misclassified_add_liquidity(tx) {
                 debug!(
                     "⏭️ Skipping add-liquidity tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+            if Self::is_liquidity_operation_trade(tx) {
+                debug!(
+                    "⏭️ Skipping liquidity-operation tx {} in extract_skipped_transaction_info (no P&L impact)",
                     tx.attributes.hash
                 );
                 continue;
