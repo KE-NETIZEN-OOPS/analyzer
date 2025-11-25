@@ -902,6 +902,7 @@ impl ZerionClient {
     /// Get wallet transactions with time range filter - returns METADATA about fetch
     /// This version returns both transactions and metadata about why fetching stopped
     /// Useful for orchestrator to track which limits were hit
+    /// Supports either relative time_range (e.g. "7d") OR custom date range (start_date/end_date in ISO 8601)
     pub async fn get_wallet_transactions_with_metadata(
         &self,
         wallet_address: &str,
@@ -909,11 +910,15 @@ impl ZerionClient {
         time_range: Option<&str>,
         max_transactions: Option<usize>,
         chain_id: Option<&str>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
     ) -> Result<(Vec<ZerionTransaction>, FetchMetadata), ZerionError> {
         let wallet_owned = wallet_address.to_string();
         let currency_owned = currency.to_string();
         let time_range_owned = time_range.map(|s| s.to_string());
         let chain_owned = chain_id.map(|s| s.to_string());
+        let start_date_owned = start_date.map(|s| s.to_string());
+        let end_date_owned = end_date.map(|s| s.to_string());
 
         retry_with_backoff(
             || self.get_wallet_transactions_with_metadata_internal(
@@ -922,6 +927,8 @@ impl ZerionClient {
                 time_range_owned.as_deref(),
                 max_transactions,
                 chain_owned.as_deref(),
+                start_date_owned.as_deref(),
+                end_date_owned.as_deref(),
             ),
             &get_zerion_retry_config(),
             classify_zerion_error,
@@ -937,7 +944,22 @@ impl ZerionClient {
         time_range: Option<&str>,
         max_transactions: Option<usize>,
         chain_id: Option<&str>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
     ) -> Result<(Vec<ZerionTransaction>, FetchMetadata), ZerionError> {
+        // CUSTOM DATE MODE: start_date provided (end_date optional, defaults to now)
+        // Mutually exclusive with time_range
+        if let Some(start) = start_date {
+            return self.get_wallet_transactions_custom_date_range(
+                wallet_address,
+                currency,
+                start,
+                end_date, // Can be None - will default to current time
+                max_transactions,
+                chain_id,
+            ).await;
+        }
+
         // HYBRID MODE: Both time_range AND max_transactions specified
         if let (Some(time_range), Some(max_tx)) = (time_range, max_transactions) {
             return self.get_wallet_transactions_hybrid(
@@ -1376,6 +1398,224 @@ impl ZerionClient {
             stopped_reason,
             time_range_requested: Some(time_range.to_string()),
             transaction_limit_requested: Some(max_transactions),
+        };
+
+        Ok((all_transactions, metadata))
+    }
+
+    /// Get wallet transactions with CUSTOM DATE RANGE filtering (ISO 8601 start/end dates)
+    /// Similar to hybrid mode but uses explicit date range instead of relative time
+    /// Returns both transactions and metadata about why fetching stopped
+    /// If end_date is None, uses current time as the end date
+    async fn get_wallet_transactions_custom_date_range(
+        &self,
+        wallet_address: &str,
+        currency: &str,
+        start_date: &str,
+        end_date: Option<&str>,
+        max_transactions: Option<usize>,
+        chain_id: Option<&str>,
+    ) -> Result<(Vec<ZerionTransaction>, FetchMetadata), ZerionError> {
+        use crate::time_utils::calculate_custom_time_range;
+
+        let start_time = std::time::Instant::now();
+        let mut all_transactions = Vec::new();
+        let mut page_num = 1u32;
+
+        // Calculate timestamps from ISO 8601 dates (end_date defaults to now if None)
+        let (min_mined_at, max_mined_at) = calculate_custom_time_range(start_date, end_date)
+            .map_err(|e| ZerionError::InvalidTimeRange(e.to_string()))?;
+
+        // Use provided chain_id or fallback to configured chain_ids
+        let base_chain_filter = chain_id.unwrap_or(&self.chain_ids);
+
+        // Final normalization before Zerion API call
+        let normalized_chain = normalize_chain_for_zerion(base_chain_filter)
+            .map_err(|e| ZerionError::InvalidChain(e))?;
+
+        if base_chain_filter != normalized_chain {
+            info!(
+                "Final chain normalization at Zerion client (custom date): '{}' -> '{}'",
+                base_chain_filter, normalized_chain
+            );
+        }
+
+        let chain_filter = normalized_chain;
+        let effective_limit = max_transactions.unwrap_or(50000); // Default high limit for custom date
+
+        // Build URL with time filters
+        let mut next_url = Some(format!(
+            "{}/v1/wallets/{}/transactions/?currency={}&page[size]={}&filter[chain_ids]={}&filter[trash]={}&filter[operation_types]={}&filter[min_mined_at]={}&filter[max_mined_at]={}",
+            self.base_url, wallet_address, currency, self.page_size, chain_filter, self.trash_filter, self.operation_types, min_mined_at, max_mined_at
+        ));
+
+        let end_date_display = end_date.unwrap_or("now");
+        info!(
+            "🔄 Starting CUSTOM DATE RANGE transaction fetch for wallet: {} ({} to {})",
+            wallet_address, start_date, end_date_display
+        );
+        info!(
+            "🎯 Time filters: {} to {} ({}ms to {}ms)",
+            start_date, end_date_display, min_mined_at, max_mined_at
+        );
+        if max_transactions.is_some() {
+            info!("🎯 Transaction limit: {}", effective_limit);
+        }
+        info!(
+            "🎯 Other filters: page_size={}, chain={}, trash={}, types={}",
+            self.page_size, chain_filter, self.trash_filter, self.operation_types
+        );
+
+        // Track whether we hit the transaction limit
+        let mut limit_reached = false;
+        let mut timeframe_exhausted = false;
+
+        // Fetch pages until we hit limit OR run out of pages in timeframe
+        while all_transactions.len() < effective_limit {
+            let Some(url) = next_url.take() else {
+                // No more pages available in the timeframe
+                info!(
+                    "📄 No more pages available in custom date range, stopping at {} transactions",
+                    all_transactions.len()
+                );
+                timeframe_exhausted = true;
+                break;
+            };
+
+            let page_start = std::time::Instant::now();
+            let remaining_needed = effective_limit - all_transactions.len();
+
+            info!(
+                "📄 Page {}: Fetching up to {} more transactions ({}/{})",
+                page_num,
+                remaining_needed,
+                all_transactions.len(),
+                effective_limit
+            );
+            debug!("🌐 URL: {}", url);
+
+            let response = self.client.get(&url).send().await?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+
+                // Check for rate limit (429)
+                if status.as_u16() == 429 {
+                    error!("Rate limit hit on page {}", page_num);
+                    return Err(ZerionError::RateLimit);
+                }
+
+                error!(
+                    "Zerion API error {} on page {}: {}",
+                    status, page_num, text
+                );
+                return Err(ZerionError::Api {
+                    message: format!("HTTP {}: {}", status, text),
+                });
+            }
+
+            let response_text = response.text().await?;
+            debug!(
+                "📄 Page {}: Response size: {} bytes",
+                page_num,
+                response_text.len()
+            );
+
+            let zerion_response: ZerionResponse = match serde_json::from_str(&response_text) {
+                Ok(response) => response,
+                Err(e) => {
+                    error!("JSON parsing failed on page {}: {}", page_num, e);
+                    error!(
+                        "Response snippet: {}",
+                        &response_text.chars().take(500).collect::<String>()
+                    );
+                    return Err(ZerionError::Json(e));
+                }
+            };
+
+            if zerion_response.data.is_empty() {
+                info!(
+                    "📄 Page {}: No more transactions in custom date range, stopping pagination",
+                    page_num
+                );
+                timeframe_exhausted = true;
+                break;
+            }
+
+            let available_count = zerion_response.data.len();
+            let to_take = std::cmp::min(remaining_needed, available_count);
+            let page_elapsed = page_start.elapsed();
+            let has_next = zerion_response.links.next.is_some();
+
+            all_transactions.extend(zerion_response.data.into_iter().take(to_take));
+
+            info!(
+                "📄 Page {}: Took {} of {} transactions in {}ms, has_next: {}",
+                page_num,
+                to_take,
+                available_count,
+                page_elapsed.as_millis(),
+                has_next
+            );
+
+            if all_transactions.len() >= effective_limit {
+                info!("🎯 Transaction limit of {} reached", effective_limit);
+                limit_reached = true;
+                break;
+            }
+
+            // Use the complete next URL provided by Zerion API
+            next_url = zerion_response.links.next;
+            if next_url.is_none() && !timeframe_exhausted {
+                timeframe_exhausted = true;
+            }
+
+            page_num += 1;
+        }
+
+        let total_elapsed = start_time.elapsed();
+        let avg_per_page = if page_num > 1 {
+            total_elapsed.as_millis() / (page_num - 1) as u128
+        } else {
+            0
+        };
+
+        // Determine why we stopped
+        let stopped_reason = if limit_reached && timeframe_exhausted {
+            StopReason::BothConditionsMet
+        } else if limit_reached {
+            StopReason::TransactionLimitReached
+        } else if timeframe_exhausted {
+            StopReason::TimeRangeExhausted
+        } else {
+            StopReason::NoMoreData
+        };
+
+        info!(
+            "📊 Custom date range fetch summary: {} pages, {} total transactions in {}ms (reason: {:?})",
+            page_num - 1,
+            all_transactions.len(),
+            total_elapsed.as_millis(),
+            stopped_reason
+        );
+        info!(
+            "Performance: avg {}ms per page, {} transactions/second",
+            avg_per_page,
+            if total_elapsed.as_secs() > 0 {
+                all_transactions.len() as u64 / total_elapsed.as_secs()
+            } else {
+                0
+            }
+        );
+
+        // Use the date range string for metadata instead of relative time
+        let time_range_str = format!("{} to {}", start_date, end_date_display);
+        let metadata = FetchMetadata {
+            transactions_fetched: all_transactions.len(),
+            stopped_reason,
+            time_range_requested: Some(time_range_str),
+            transaction_limit_requested: max_transactions,
         };
 
         Ok((all_transactions, metadata))
@@ -2069,6 +2309,139 @@ impl ZerionClient {
         Err(format!("Unable to parse '{}' as Decimal with any method", numeric_str))
     }
 
+    /// Detect Add Liquidity operations misclassified as "trade" by Zerion API
+    ///
+    /// Pattern:
+    /// - operation_type == "trade"
+    /// - sent_to == "" (empty string - indicates contract interaction)
+    /// - ALL transfers have direction == "out"
+    /// - ALL transfers have the same recipient address
+    /// - 2+ different token symbols being sent
+    fn is_misclassified_add_liquidity(tx: &ZerionTransaction) -> bool {
+        // Check: operation_type == "trade" && sent_to is empty
+        if tx.attributes.operation_type != "trade" || !tx.attributes.sent_to.is_empty() {
+            return false;
+        }
+
+        let transfers = &tx.attributes.transfers;
+
+        // Need at least 2 transfers for add liquidity
+        if transfers.len() < 2 {
+            return false;
+        }
+
+        // Check: ALL transfers are "out" direction
+        let all_out = transfers.iter().all(|t| t.direction == "out");
+        if !all_out {
+            return false;
+        }
+
+        // Check: All transfers go to same recipient
+        let first_recipient = &transfers[0].recipient;
+        if first_recipient.is_empty() {
+            return false;
+        }
+        let same_recipient = transfers.iter().all(|t| &t.recipient == first_recipient);
+        if !same_recipient {
+            return false;
+        }
+
+        // Check: 2+ different token symbols
+        let symbols: std::collections::HashSet<_> = transfers
+            .iter()
+            .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.as_str()))
+            .collect();
+
+        symbols.len() >= 2
+    }
+
+    /// Detect Protocol Interactions misclassified as "send" by Zerion API
+    ///
+    /// Pattern:
+    /// - operation_type == "send"
+    /// - sent_to == "" (empty string - indicates contract interaction, not wallet-to-wallet transfer)
+    fn is_misclassified_protocol_interaction(tx: &ZerionTransaction) -> bool {
+        tx.attributes.operation_type == "send" && tx.attributes.sent_to.is_empty()
+    }
+
+    /// Detect Liquidity Removal operations misclassified as "send" by Zerion API
+    ///
+    /// Pattern:
+    /// - operation_type == "send"
+    /// - Exactly 2 transfers
+    /// - Both transfers are "out" direction
+    /// - 2 different token symbols (base token like SOL/WSOL + target token)
+    fn is_liquidity_removal_send(tx: &ZerionTransaction) -> bool {
+        // Must be "send" operation
+        if tx.attributes.operation_type != "send" {
+            return false;
+        }
+
+        let transfers = &tx.attributes.transfers;
+
+        // Must have exactly 2 transfers
+        if transfers.len() != 2 {
+            return false;
+        }
+
+        // Both must be "out" direction
+        if !transfers.iter().all(|t| t.direction == "out") {
+            return false;
+        }
+
+        // Must involve 2 different tokens (base + target)
+        let symbols: std::collections::HashSet<_> = transfers
+            .iter()
+            .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.as_str()))
+            .collect();
+
+        if symbols.len() != 2 {
+            return false;
+        }
+
+        // One must be SOL/WSOL (base token)
+        symbols.contains("SOL") || symbols.contains("WSOL")
+    }
+
+    /// Detect Liquidity Addition operations misclassified as "receive" by Zerion API
+    ///
+    /// Pattern:
+    /// - operation_type == "receive"
+    /// - Exactly 2 transfers
+    /// - Both transfers are "in" direction
+    /// - 2 different token symbols (base token like SOL/WSOL + target token)
+    fn is_liquidity_addition_receive(tx: &ZerionTransaction) -> bool {
+        // Must be "receive" operation
+        if tx.attributes.operation_type != "receive" {
+            return false;
+        }
+
+        let transfers = &tx.attributes.transfers;
+
+        // Must have exactly 2 transfers
+        if transfers.len() != 2 {
+            return false;
+        }
+
+        // Both must be "in" direction
+        if !transfers.iter().all(|t| t.direction == "in") {
+            return false;
+        }
+
+        // Must involve 2 different tokens (base + target)
+        let symbols: std::collections::HashSet<_> = transfers
+            .iter()
+            .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.as_str()))
+            .collect();
+
+        if symbols.len() != 2 {
+            return false;
+        }
+
+        // One must be SOL/WSOL (base token)
+        symbols.contains("SOL") || symbols.contains("WSOL")
+    }
+
     pub fn convert_to_financial_events(
         &self,
         transactions: &[ZerionTransaction],
@@ -2098,8 +2471,42 @@ impl ZerionClient {
                 tx.attributes.operation_type
             );
 
-            // Only process trade and send operations
-            match tx.attributes.operation_type.as_str() {
+            // RECLASSIFY MISCLASSIFIED TRANSACTIONS
+            // Zerion API sometimes misclassifies DeFi operations:
+            // - "Add Liquidity" is labeled as "trade" (should be "deposit")
+            // - "Protocol Interactions" are labeled as "send" (should be "deposit")
+            // - "Liquidity Removals" are labeled as "send" with 2 tokens out (should be "deposit")
+            // - "Liquidity Additions" are labeled as "receive" with 2 tokens in (should be "deposit")
+            let effective_operation_type = if Self::is_misclassified_add_liquidity(tx) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'trade' to 'deposit' (Add Liquidity detected: {} tokens sent to same pool)",
+                    tx.id, tx.attributes.hash, tx.attributes.transfers.len()
+                );
+                "deposit"
+            } else if Self::is_misclassified_protocol_interaction(tx) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'send' to 'deposit' (Protocol Interaction detected: sent_to is empty)",
+                    tx.id, tx.attributes.hash
+                );
+                "deposit"
+            } else if Self::is_liquidity_removal_send(tx) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'send' to 'deposit' (Liquidity Removal detected: 2 tokens out including SOL/WSOL)",
+                    tx.id, tx.attributes.hash
+                );
+                "deposit"
+            } else if Self::is_liquidity_addition_receive(tx) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'receive' to 'deposit' (Liquidity Addition detected: 2 tokens in including SOL/WSOL)",
+                    tx.id, tx.attributes.hash
+                );
+                "deposit"
+            } else {
+                tx.attributes.operation_type.as_str()
+            };
+
+            // Process based on effective (reclassified) operation type
+            match effective_operation_type {
                 "trade" => {
                     processed_count += 1;
                     let transfer_count = tx.attributes.transfers.len();
@@ -2225,6 +2632,15 @@ impl ZerionClient {
                         "📊 Transaction {}: {} transfers → {} events",
                         tx.id, transfer_count, tx_events
                     );
+                }
+                "deposit" => {
+                    // Deposit transactions (including reclassified Add Liquidity and Protocol Interactions)
+                    // have no P&L impact - they're one-sided movements to protocols/pools
+                    debug!(
+                        "⏭️ Skipping deposit transaction {} (hash: {}) - no P&L impact",
+                        tx.id, tx.attributes.hash
+                    );
+                    skipped_count += 1;
                 }
                 _ => {
                     debug!(
@@ -2488,6 +2904,38 @@ impl ZerionClient {
         let mut skipped_info = Vec::new();
 
         for tx in transactions {
+            // === CRITICAL: Apply same reclassification as convert_to_financial_events ===
+            // Skip transactions that would be reclassified as "deposit" (add liquidity, protocol interactions, liquidity removals/additions)
+            // These should NOT be enriched because they have no P&L impact
+            if Self::is_misclassified_add_liquidity(tx) {
+                debug!(
+                    "⏭️ Skipping add-liquidity tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+            if Self::is_misclassified_protocol_interaction(tx) {
+                debug!(
+                    "⏭️ Skipping protocol-interaction tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+            if Self::is_liquidity_removal_send(tx) {
+                debug!(
+                    "⏭️ Skipping liquidity-removal tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+            if Self::is_liquidity_addition_receive(tx) {
+                debug!(
+                    "⏭️ Skipping liquidity-addition tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+
             // Only process trade, send, and receive types
             if !matches!(
                 tx.attributes.operation_type.as_str(),
