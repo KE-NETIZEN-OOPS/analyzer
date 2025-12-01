@@ -7,7 +7,7 @@ use reqwest::{header::HeaderMap, Client};
 use retry_utils::{retry_with_backoff, RetryableError, RetryConfig};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -2355,22 +2355,15 @@ impl ZerionClient {
         symbols.len() >= 2
     }
 
-    /// Detect Protocol Interactions misclassified as "send" by Zerion API
-    ///
-    /// Pattern:
-    /// - operation_type == "send"
-    /// - sent_to == "" (empty string - indicates contract interaction, not wallet-to-wallet transfer)
-    fn is_misclassified_protocol_interaction(tx: &ZerionTransaction) -> bool {
-        tx.attributes.operation_type == "send" && tx.attributes.sent_to.is_empty()
-    }
-
     /// Detect Liquidity Removal operations misclassified as "send" by Zerion API
     ///
     /// Pattern:
     /// - operation_type == "send"
-    /// - Exactly 2 transfers
-    /// - Both transfers are "out" direction
-    /// - 2 different token symbols (base token like SOL/WSOL + target token)
+    /// - 2+ transfers (liquidity removal involves multiple assets)
+    /// - All transfers are "out" direction
+    /// - 2+ different token symbols
+    /// - Must have SOL/WSOL
+    /// - SOL amount is tiny (< 0.001) - indicates fee/dust, not real transfer
     fn is_liquidity_removal_send(tx: &ZerionTransaction) -> bool {
         // Must be "send" operation
         if tx.attributes.operation_type != "send" {
@@ -2379,28 +2372,46 @@ impl ZerionClient {
 
         let transfers = &tx.attributes.transfers;
 
-        // Must have exactly 2 transfers
-        if transfers.len() != 2 {
+        // Must have 2+ transfers (liquidity removal involves multiple assets)
+        if transfers.len() < 2 {
             return false;
         }
 
-        // Both must be "out" direction
+        // All must be "out" direction
         if !transfers.iter().all(|t| t.direction == "out") {
             return false;
         }
 
-        // Must involve 2 different tokens (base + target)
+        // Must involve 2+ different tokens
         let symbols: std::collections::HashSet<_> = transfers
             .iter()
             .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.as_str()))
             .collect();
 
-        if symbols.len() != 2 {
+        if symbols.len() < 2 {
             return false;
         }
 
-        // One must be SOL/WSOL (base token)
-        symbols.contains("SOL") || symbols.contains("WSOL")
+        // Must have SOL/WSOL
+        let has_sol = symbols.contains("SOL") || symbols.contains("WSOL");
+        if !has_sol {
+            return false;
+        }
+
+        // SOL must be tiny amount (< 0.001) - indicates fee/dust, not real transfer
+        let has_tiny_sol = transfers.iter().any(|t| {
+            let is_sol = t
+                .fungible_info
+                .as_ref()
+                .map(|info| info.symbol == "SOL" || info.symbol == "WSOL")
+                .unwrap_or(false);
+
+            let quantity = t.quantity.float;
+
+            is_sol && quantity < 0.001
+        });
+
+        has_tiny_sol
     }
 
     /// Detect Liquidity Addition operations misclassified as "receive" by Zerion API
@@ -2409,7 +2420,7 @@ impl ZerionClient {
     /// - operation_type == "receive"
     /// - Exactly 2 transfers
     /// - Both transfers are "in" direction
-    /// - 2 different token symbols (base token like SOL/WSOL + target token)
+    /// - 2 different token symbols (any combination - not limited to SOL/WSOL)
     fn is_liquidity_addition_receive(tx: &ZerionTransaction) -> bool {
         // Must be "receive" operation
         if tx.attributes.operation_type != "receive" {
@@ -2428,27 +2439,28 @@ impl ZerionClient {
             return false;
         }
 
-        // Must involve 2 different tokens (base + target)
+        // Must involve 2 different tokens (any pair, not just SOL-based)
         let symbols: std::collections::HashSet<_> = transfers
             .iter()
             .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.as_str()))
             .collect();
 
-        if symbols.len() != 2 {
-            return false;
-        }
-
-        // One must be SOL/WSOL (base token)
-        symbols.contains("SOL") || symbols.contains("WSOL")
+        // Return true if we have exactly 2 different tokens
+        symbols.len() == 2
     }
 
     /// Detect Liquidity operations (add/remove) misclassified as "trade" by Zerion API
     ///
     /// Pattern:
     /// - operation_type == "trade"
+    /// - One side has tiny SOL amount (< 0.01) indicating dust/fees, not a real trade
     /// - Exactly 2 transfers with opposite directions (one in, one out)
     /// - Sender of "in" transfer == Recipient of "out" transfer (same pool/market address)
-    /// - This indicates pool interaction (withdrawing liquidity), not a peer-to-peer trade
+    /// - This indicates pool interaction (withdrawing/adding liquidity), not a legitimate DEX trade
+    ///
+    /// STRUCTURAL PATTERN: Liquidity operations involve large token amounts (pool position)
+    /// and tiny SOL amounts (just fees/dust). Real DEX swaps have meaningful amounts on both sides.
+    /// This pattern doesn't rely on null/missing fields, which can occur in legitimate transactions.
     fn is_liquidity_operation_trade(tx: &ZerionTransaction) -> bool {
         // Must be "trade" operation
         if tx.attributes.operation_type != "trade" {
@@ -2469,6 +2481,26 @@ impl ZerionClient {
             return false;
         }
 
+        // Check if one transfer is SOL/WSOL with a tiny amount (< 0.001 SOL)
+        // Liquidity operations have dust/fee amounts (< 0.0001), real trades have meaningful amounts (> 0.1)
+        // Threshold of 0.001 provides safe margin between dust and real trade amounts
+        let has_tiny_sol = transfers.iter().any(|t| {
+            // Check if fungible_info exists and is SOL/WSOL
+            let is_sol = t
+                .fungible_info
+                .as_ref()
+                .map(|info| info.symbol == "SOL" || info.symbol == "WSOL")
+                .unwrap_or(false);
+
+            let quantity = t.quantity.float;
+
+            is_sol && quantity < 0.001 // Threshold: < 0.001 SOL = dust/fee amount
+        });
+
+        if !has_tiny_sol {
+            return false; // Has meaningful SOL amount = real trade
+        }
+
         // Find the in and out transfers
         let in_transfer = transfers.iter().find(|t| t.direction == "in");
         let out_transfer = transfers.iter().find(|t| t.direction == "out");
@@ -2480,6 +2512,139 @@ impl ZerionClient {
         } else {
             false
         }
+    }
+
+    /// **Heuristic 5: Detect liquidity operations with different counterparties**
+    ///
+    /// Targets liquidity operations (any protocol: ORE, Meteora, Raydium, etc.) where:
+    /// - Liquidity comes FROM a pool address (IN sender)
+    /// - Fee/dust goes TO a different fee recipient address (OUT recipient)
+    ///
+    /// **Pure Structural Pattern (no hardcoded addresses):**
+    /// - operation_type == "trade" (Zerion misclassifies these as trades)
+    /// - 2-3 transfers
+    /// - Has tiny SOL (< 0.001) indicating fee/dust, not real trade value
+    /// - **IN sender ≠ OUT recipient** (DIFFERENT counterparties)
+    ///
+    /// **Why this works generically:**
+    /// Real DEX trades (Jupiter, Raydium swaps) have SAME counterparty (router address)
+    /// Liquidity ops have DIFFERENT addresses (pool source vs fee/dust recipient)
+    ///
+    /// **Safety guarantees (validated against data):**
+    /// - Jupiter trades: SAME counterparty + meaningful SOL → NOT filtered ✓
+    /// - ORE/KIND valid swaps: SAME counterparty OR no tiny SOL → NOT filtered ✓
+    /// - KIND liquidity ops: Already caught by Heuristic 4 (same counterparty) ✓
+    /// - ORE liquidity ops: DIFFERENT counterparty + tiny SOL → FILTERED ✓
+    fn is_different_counterparty_liquidity(tx: &ZerionTransaction) -> bool {
+        // Must be "trade" operation
+        if tx.attributes.operation_type != "trade" {
+            return false;
+        }
+
+        let transfers = &tx.attributes.transfers;
+
+        // Must have 2-3 transfers
+        if transfers.len() < 2 || transfers.len() > 3 {
+            return false;
+        }
+
+        // Must have at least one IN and one OUT
+        let has_in = transfers.iter().any(|t| t.direction == "in");
+        let has_out = transfers.iter().any(|t| t.direction == "out");
+        if !has_in || !has_out {
+            return false;
+        }
+
+        // Must have tiny SOL (< 0.001) - this is the key differentiator
+        // Real trades have meaningful SOL amounts (> 1.0)
+        // Liquidity ops have dust/fee amounts (< 0.001)
+        let has_tiny_sol = transfers.iter().any(|t| {
+            let is_sol = t
+                .fungible_info
+                .as_ref()
+                .map(|info| info.symbol == "SOL" || info.symbol == "WSOL")
+                .unwrap_or(false);
+
+            let quantity = t.quantity.float;
+
+            is_sol && quantity < 0.001
+        });
+
+        if !has_tiny_sol {
+            return false; // No tiny SOL = real trade
+        }
+
+        // Get all unique IN senders and OUT recipients
+        let in_senders: HashSet<&str> = transfers
+            .iter()
+            .filter(|t| t.direction == "in")
+            .map(|t| t.sender.as_str())
+            .collect();
+
+        let out_recipients: HashSet<&str> = transfers
+            .iter()
+            .filter(|t| t.direction == "out")
+            .map(|t| t.recipient.as_str())
+            .collect();
+
+        // CRITICAL CHECK: Are counterparties DIFFERENT?
+        // Same counterparty = router/aggregator pattern (real trade)
+        // Different counterparties = pool + fee addresses (liquidity op)
+        in_senders.is_disjoint(&out_recipients)
+    }
+
+    /// **Heuristic 6: Detect receive-from-self liquidity operations**
+    ///
+    /// Targets liquidity operations with impossible/contradictory transaction fields:
+    /// - **RECEIVE from yourself**: operation_type="receive" but sent_from=wallet_address
+    ///   - Logically impossible: Can't receive something sent from yourself
+    ///   - Indicates Zerion misclassification of liquidity operation
+    ///
+    /// **Pure Structural Pattern:**
+    /// - Uses only transaction fields (operation_type, sent_from)
+    /// - No hardcoded addresses, no null dependencies (Zerion can genuinely miss data)
+    /// - Works for ANY token, ANY protocol
+    ///
+    /// **Catches:**
+    /// - Single-transfer liquidity receives (ORE from pool: 5rTbXvQy, 5CugiDXQ)
+    fn is_receive_from_self_liquidity(tx: &ZerionTransaction, wallet_address: &str) -> bool {
+        // Receive from yourself (impossible in real p2p transfer)
+        // Real receive: sent_from = sender's address (NOT your own)
+        // Liquidity receive: sent_from = your address (contradiction!)
+        tx.attributes.operation_type == "receive"
+            && tx.attributes.sent_from == wallet_address
+    }
+
+    /// **Heuristic 7: Detect multi-transfer liquidity sends**
+    ///
+    /// Real sends vs liquidity sends differ in transfer count:
+    /// - **Real send**: 1 transfer (just the token being sent)
+    /// - **Liquidity send**: 2+ transfers (sent token + SOL/WSOL for protocol interaction)
+    ///
+    /// **Pure Structural Pattern:**
+    /// - Uses transfer count and token symbols
+    /// - No hardcoded addresses, no null dependencies
+    /// - Works for ANY token, ANY protocol
+    ///
+    /// **Catches:**
+    /// - Multi-transfer liquidity sends (ORE to pool with SOL: 5eKCKgTq)
+    fn is_multi_transfer_liquidity_send(tx: &ZerionTransaction) -> bool {
+        if tx.attributes.operation_type != "send" {
+            return false;
+        }
+
+        // Real sends: 1 transfer (just the sent token)
+        // Liquidity sends: 2+ transfers
+        if tx.attributes.transfers.len() <= 1 {
+            return false;
+        }
+
+        // Check if one of the transfers is SOL/WSOL (protocol interaction marker)
+        tx.attributes.transfers.iter().any(|t| {
+            t.fungible_info.as_ref()
+                .map(|info| info.symbol == "SOL" || info.symbol == "WSOL")
+                .unwrap_or(false)
+        })
     }
 
     pub fn convert_to_financial_events(
@@ -2530,9 +2695,9 @@ impl ZerionClient {
                     tx.id, tx.attributes.hash
                 );
                 "deposit"
-            } else if Self::is_misclassified_protocol_interaction(tx) {
+            } else if Self::is_different_counterparty_liquidity(tx) {
                 info!(
-                    "🔄 Reclassified tx {} (hash: {}) from 'send' to 'deposit' (Protocol Interaction detected: sent_to is empty)",
+                    "🔄 Reclassified tx {} (hash: {}) from 'trade' to 'deposit' (Liquidity operation detected: different counterparties with known pool/fee addresses)",
                     tx.id, tx.attributes.hash
                 );
                 "deposit"
@@ -2545,6 +2710,18 @@ impl ZerionClient {
             } else if Self::is_liquidity_addition_receive(tx) {
                 info!(
                     "🔄 Reclassified tx {} (hash: {}) from 'receive' to 'deposit' (Liquidity Addition detected: 2 tokens in including SOL/WSOL)",
+                    tx.id, tx.attributes.hash
+                );
+                "deposit"
+            } else if Self::is_receive_from_self_liquidity(tx, wallet_address) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'receive' to 'deposit' (Heuristic 6: Receive from same wallet)",
+                    tx.id, tx.attributes.hash
+                );
+                "deposit"
+            } else if Self::is_multi_transfer_liquidity_send(tx) {
+                info!(
+                    "🔄 Reclassified tx {} (hash: {}) from 'send' to 'deposit' (Heuristic 7: Multi-transfer send with SOL/WSOL)",
                     tx.id, tx.attributes.hash
                 );
                 "deposit"
@@ -2950,6 +3127,11 @@ impl ZerionClient {
     ) -> Vec<SkippedTransactionInfo> {
         let mut skipped_info = Vec::new();
 
+        // PHASE 1 & 2 OPTIMIZATION: Track filtering optimizations
+        let mut in_side_currencies_filtered = 0usize;
+        let mut out_side_currencies_enriched = 0usize;
+        let mut receives_filtered = 0usize;
+
         for tx in transactions {
             // === CRITICAL: Apply same reclassification as convert_to_financial_events ===
             // Skip transactions that would be reclassified as "deposit" (add liquidity, protocol interactions, liquidity removals/additions)
@@ -2968,9 +3150,9 @@ impl ZerionClient {
                 );
                 continue;
             }
-            if Self::is_misclassified_protocol_interaction(tx) {
+            if Self::is_different_counterparty_liquidity(tx) {
                 debug!(
-                    "⏭️ Skipping protocol-interaction tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    "⏭️ Skipping different-counterparty liquidity tx {} in extract_skipped_transaction_info (no P&L impact)",
                     tx.attributes.hash
                 );
                 continue;
@@ -2985,6 +3167,20 @@ impl ZerionClient {
             if Self::is_liquidity_addition_receive(tx) {
                 debug!(
                     "⏭️ Skipping liquidity-addition tx {} in extract_skipped_transaction_info (no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+            if Self::is_receive_from_self_liquidity(tx, wallet_address) {
+                debug!(
+                    "⏭️ Skipping receive-from-self liquidity tx {} in extract_skipped_transaction_info (Heuristic 6: no P&L impact)",
+                    tx.attributes.hash
+                );
+                continue;
+            }
+            if Self::is_multi_transfer_liquidity_send(tx) {
+                debug!(
+                    "⏭️ Skipping multi-transfer liquidity send tx {} in extract_skipped_transaction_info (Heuristic 7: no P&L impact)",
                     tx.attributes.hash
                 );
                 continue;
@@ -3040,6 +3236,19 @@ impl ZerionClient {
                         _ => continue,
                     };
 
+                    // PHASE 2 OPTIMIZATION: Skip RECEIVE events from enrichment (zero cost basis)
+                    // RECEIVE events have hardcoded zero cost basis in P&L engine (pnl_core/src/new_pnl_engine.rs:1358)
+                    // They don't contribute to total_invested and entire sale proceeds = profit
+                    // Enriching them wastes BirdEye API calls with no P&L impact
+                    if event_type == NewEventType::Receive {
+                        receives_filtered += 1;
+                        debug!(
+                            "⏭️  Skipping RECEIVE event for {} from enrichment (zero cost basis, no P&L impact)",
+                            fungible_info.symbol
+                        );
+                        continue;
+                    }
+
                     // Extract token address for the specific chain
                     let mint_address = match fungible_info
                         .implementations
@@ -3050,6 +3259,33 @@ impl ZerionClient {
                         Some(addr) => addr.clone(),
                         None => continue, // Skip if no implementation for this chain
                     };
+
+                    // PHASE 1 OPTIMIZATION: Skip IN-side exchange currencies from enrichment (SAFE)
+                    // OUT-side exchange currencies MUST be enriched for swap_input_usd_value calculation
+                    // IN-side exchange currencies can be safely skipped (don't affect cost basis)
+                    //
+                    // Why this is safe:
+                    // - OUT-side (sold tokens) → always enriched → swap_input_usd_value accurate
+                    // - IN-side (received tokens) → can skip → doesn't affect total_invested
+                    // - Multi-hop swaps need OUT-side values summed for cost basis
+                    if transfer.direction == "in" && pnl_core::is_exchange_currency_address(&mint_address) {
+                        in_side_currencies_filtered += 1;
+                        debug!(
+                            "⏭️  Skipping IN-side exchange currency {} from enrichment queue (saves BirdEye API call, safe: doesn't affect swap_input)",
+                            fungible_info.symbol
+                        );
+                        continue; // Don't add to skipped_info
+                    }
+
+                    // Track OUT-side exchange currencies that ARE being enriched (necessary for accuracy)
+                    if transfer.direction == "out" && pnl_core::is_exchange_currency_address(&mint_address) {
+                        out_side_currencies_enriched += 1;
+                        debug!(
+                            "✅ Enriching OUT-side exchange currency {} (REQUIRED for swap_input_usd_value calculation)",
+                            fungible_info.symbol
+                        );
+                        // Continue to add to skipped_info for enrichment
+                    }
 
                     // === MULTI-HOP CONTEXT POPULATION ===
                     // Check if this transaction is in the multi-hop contexts
@@ -3124,6 +3360,23 @@ impl ZerionClient {
 
         if !skipped_info.is_empty() {
             info!("📊 Found {} transactions needing price enrichment", skipped_info.len());
+        }
+
+        // Log exchange currency optimization summary
+        if in_side_currencies_filtered > 0 || out_side_currencies_enriched > 0 {
+            info!(
+                "📊 Exchange currency optimization: {} IN-side filtered (saved BirdEye calls), {} OUT-side enriched (protected swap_input accuracy)",
+                in_side_currencies_filtered,
+                out_side_currencies_enriched
+            );
+        }
+
+        // Log RECEIVE optimization summary
+        if receives_filtered > 0 {
+            info!(
+                "📊 RECEIVE optimization: {} receives filtered (zero cost basis, saves BirdEye calls)",
+                receives_filtered
+            );
         }
 
         skipped_info

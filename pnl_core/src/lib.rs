@@ -1,10 +1,12 @@
 // Removed timeframe module - functions were never used in actual P&L processing
+pub mod currency_utils;
 pub mod history_parser;
 pub mod new_parser;
 pub mod new_pnl_engine;
 pub mod zerion_balance_fetcher;
 
 // New algorithm exports (primary P&L system)
+pub use currency_utils::is_exchange_currency_address;
 pub use zerion_balance_fetcher::{TokenBalance, ZerionBalanceFetcher};
 pub use history_parser::{
     HistoryBalanceChange, HistoryTransaction, HistoryTransactionParser, ParsedHistoryTransaction,

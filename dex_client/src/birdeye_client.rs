@@ -43,7 +43,7 @@ fn classify_birdeye_error(error: &BirdEyeError) -> RetryableError {
 fn get_birdeye_retry_config() -> RetryConfig {
     RetryConfig {
         max_attempts: 3,
-        rate_limit_delays_ms: vec![500, 1000, 2000],
+        rate_limit_delays_ms: vec![],  // NO RETRIES for 429 - RateLimiter prevents them
         server_error_delays_ms: vec![300, 600, 1200],
         timeout_delays_ms: vec![500, 1000],
     }
@@ -2633,6 +2633,20 @@ impl BirdEyeClient {
         Ok(portfolio_tokens)
     }
 
+    /// Normalize SOL address variants to the canonical wrapped SOL address for BirdEye API
+    /// BirdEye only recognizes So11111111111111111111111111111111111111112
+    fn normalize_sol_address_for_birdeye(token_address: &str) -> String {
+        match token_address {
+            // Convert all SOL variants to canonical wrapped SOL address
+            "11111111111111111111111111111111" |      // System program (32 ones)
+            "11111111111111111111111111111112" => {   // Base58 decoded variant
+                "So11111111111111111111111111111111111111112".to_string()
+            },
+            // All other addresses pass through unchanged
+            _ => token_address.to_string()
+        }
+    }
+
     /// Get historical price for a token at a specific Unix timestamp
     /// Get historical price for a token at a specific Unix timestamp (with retry)
     pub async fn get_historical_price_unix(
@@ -2659,16 +2673,27 @@ impl BirdEyeClient {
         unix_time: i64,
         chain: Option<&str>,
     ) -> Result<f64, BirdEyeError> {
+        // Normalize SOL address for BirdEye API compatibility
+        let normalized_address = Self::normalize_sol_address_for_birdeye(token_address);
+
+        // Log if normalization occurred
+        if normalized_address != token_address {
+            info!(
+                "[BIRDEYE HISTORICAL] 🔄 Normalized SOL address: {} -> {} (BirdEye compatibility)",
+                token_address, normalized_address
+            );
+        }
+
         let url = format!("{}/defi/historical_price_unix", self.config.api_base_url);
         let chain = chain.unwrap_or("solana");
 
         info!(
             "[BIRDEYE HISTORICAL] Fetching historical price for token: {} at unix time: {} on chain: {}",
-            token_address, unix_time, chain
+            normalized_address, unix_time, chain
         );
         info!(
             "[BIRDEYE HISTORICAL] API URL: {}?address={}&unixtime={}&chain={}",
-            url, token_address, unix_time, chain
+            url, normalized_address, unix_time, chain
         );
         info!("[BIRDEYE HISTORICAL] Headers: X-API-KEY=***");
 
@@ -2677,7 +2702,7 @@ impl BirdEyeClient {
             .get(&url)
             .header("X-API-KEY", &self.config.api_key)
             .query(&[
-                ("address", token_address),
+                ("address", normalized_address.as_str()),
                 ("unixtime", &unix_time.to_string()),
                 ("chain", chain),
             ])
@@ -2734,7 +2759,7 @@ impl BirdEyeClient {
         let price = price_response.data.value;
         info!(
             "[BIRDEYE HISTORICAL] ✓ Retrieved historical price for token {}: ${} at unix time {}",
-            token_address, price, unix_time
+            normalized_address, price, unix_time
         );
 
         Ok(price)

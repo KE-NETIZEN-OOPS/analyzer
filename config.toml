@@ -25,11 +25,19 @@ min_boost_amount = 100.0    # Minimum boost amount to consider
 max_boosted_tokens = 25     # Limit boosted tokens for quality filtering
 scraperapi_key = "88313baee2043c1503199e462e1b3b7f"  # ScraperAPI key for Cloudflare bypass
 
-# BirdEye configuration - used only for current portfolio fetching in hybrid mode
+# BirdEye configuration - used only for historical prices and trader discovery
 [birdeye]
 api_key = "5ff313b239ac42e297b830b10ea1871d"
 api_base_url = "https://public-api.birdeye.so"
 request_timeout_seconds = 30
+
+# Jupiter Price API V3 configuration - used for current token prices (FREE, 1 req/sec)
+[jupiter]
+price_api_url = "https://lite-api.jup.ag/price/v3"
+rate_limit_delay_ms = 1000  # 1 second between batches (enforces 1 req/sec)
+max_retry_delay_ms = 30000  # 30 second cap for 429 exponential backoff
+non_recoverable_retry_attempts = 3  # Retry 3 times for non-429 errors
+non_recoverable_retry_delay_ms = 2000  # 2 seconds between non-429 retries
 
 # Zerion API configuration (alternative to BirdEye)
 [zerion]

@@ -127,6 +127,94 @@ pub fn supported_time_ranges() -> Vec<&'static str> {
     ]
 }
 
+/// Parse ISO 8601 timestamp string to DateTime<Utc>
+/// Supports formats like: "2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000Z"
+pub fn parse_iso_timestamp(input: &str) -> Result<DateTime<Utc>, ParseTimeError> {
+    let input = input.trim();
+
+    if input.is_empty() {
+        return Err(ParseTimeError::InvalidFormat("Empty timestamp string".to_string()));
+    }
+
+    // Try parsing ISO 8601 format
+    DateTime::parse_from_rfc3339(input)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| ParseTimeError::InvalidFormat(format!("Invalid ISO 8601 timestamp: {}. Error: {}", input, e)))
+}
+
+/// Calculate custom time range timestamps for Zerion API from ISO 8601 start/end dates
+/// Returns (min_mined_at, max_mined_at) in Zerion format (13-digit milliseconds)
+/// If end_date is None, uses current time as the end date
+pub fn calculate_custom_time_range(
+    start_date: &str,
+    end_date: Option<&str>,
+) -> Result<(String, String), ParseTimeError> {
+    let start_dt = parse_iso_timestamp(start_date)?;
+    let end_dt = match end_date {
+        Some(end) => parse_iso_timestamp(end)?,
+        None => Utc::now(), // Default to current time if no end_date provided
+    };
+
+    // Validate end_date > start_date
+    if end_dt <= start_dt {
+        let end_str = end_date.unwrap_or("now");
+        return Err(ParseTimeError::InvalidRange(
+            format!("End date ({}) must be after start date ({})", end_str, start_date)
+        ));
+    }
+
+    // Validate range <= 2 years
+    let max_duration = Duration::days(365 * 2);
+    let actual_duration = end_dt - start_dt;
+    if actual_duration > max_duration {
+        return Err(ParseTimeError::InvalidRange(
+            format!("Date range ({} days) exceeds maximum allowed (730 days / 2 years)",
+                actual_duration.num_days())
+        ));
+    }
+
+    let min_mined_at = to_zerion_timestamp(start_dt);
+    let max_mined_at = to_zerion_timestamp(end_dt);
+
+    Ok((min_mined_at, max_mined_at))
+}
+
+/// Validate custom date range parameters
+/// Returns Ok(()) if valid, Err with description if invalid
+/// Note: If only start_date is provided, end_date defaults to current time
+pub fn validate_custom_date_range(
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    time_range: Option<&str>,
+) -> Result<(), ParseTimeError> {
+    // Check for mutual exclusivity: can't have both time_range and custom dates
+    if time_range.is_some() && (start_date.is_some() || end_date.is_some()) {
+        return Err(ParseTimeError::InvalidRange(
+            "Cannot specify both time_range and custom date range (start_date/end_date). Use one or the other.".to_string()
+        ));
+    }
+
+    // Validate custom dates
+    match (start_date, end_date) {
+        (Some(start), end) => {
+            // start_date provided, end_date optional (defaults to now)
+            // Validate the actual timestamps and range
+            calculate_custom_time_range(start, end)?;
+        }
+        (None, Some(_)) => {
+            // end_date without start_date is not allowed
+            return Err(ParseTimeError::InvalidFormat(
+                "end_date provided but start_date is missing. Provide start_date (end_date will default to current time if omitted).".to_string()
+            ));
+        }
+        (None, None) => {
+            // No custom dates, that's fine
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

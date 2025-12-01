@@ -122,8 +122,20 @@ pub async fn submit_batch_job(
         use zerion_client::time_utils::is_valid_time_range;
         if !is_valid_time_range(time_range) {
             return Err(ApiError::Validation(
-                format!("Invalid time range '{}'. Use formats like: 1h, 7d, 1m, 1y", time_range),
+                format!("Invalid time range '{}'. Use formats like: 1h, 7d, 1m, 3m, 1y", time_range),
             ));
+        }
+    }
+
+    // Validate custom date range (start_date/end_date)
+    {
+        use zerion_client::time_utils::validate_custom_date_range;
+        if let Err(e) = validate_custom_date_range(
+            request.start_date.as_deref(),
+            request.end_date.as_deref(),
+            request.time_range.as_deref(),
+        ) {
+            return Err(ApiError::Validation(e.to_string()));
         }
     }
 
@@ -160,6 +172,8 @@ pub async fn submit_batch_job(
             request.chain.clone(),
             request.time_range.clone(),
             request.max_transactions,
+            request.start_date.clone(),
+            request.end_date.clone(),
         )
         .await?;
 
@@ -915,7 +929,7 @@ pub async fn get_all_results(
         .map_err(|e| ApiError::Internal(format!("Failed to fetch stats: {}", e)))?;
 
     let mapping_start = std::time::Instant::now();
-    // Convert to response format - using summary data directly (NO deserialization!)
+    // Convert to response format - now includes token_results
     let results: Vec<StoredPnLResultSummary> = summary_results
         .into_iter()
         .map(|summary| StoredPnLResultSummary {
@@ -941,6 +955,21 @@ pub async fn get_all_results(
             transaction_limit_requested: summary.transaction_limit_requested,
             transactions_fetched: summary.transactions_fetched,
             was_transaction_limit_hit: summary.was_transaction_limit_hit,
+            // Copy-trading metrics
+            expectancy_percentage: summary.expectancy_percentage,
+            median_loss_percentage: summary.median_loss_percentage,
+            skill_pnl_ratio: summary.skill_pnl_ratio,
+            median_roi_percentage: summary.median_roi_percentage,
+            avg_win_percentage: summary.avg_win_percentage,
+            avg_loss_percentage: summary.avg_loss_percentage,
+            median_profit_usd: summary.median_profit_usd,
+            top_1_pnl_usd: summary.top_1_pnl_usd,
+            token_win_rate_percentage: summary.token_win_rate_percentage,
+            // Minimal token summaries for dynamic filtering (only token_address and roi_percentage)
+            token_results: summary.token_results.into_iter().map(|token| TokenResultSummary {
+                token_address: token.token_address,
+                roi_percentage: token.roi_percentage,
+            }).collect(),
         })
         .collect();
     info!("⏱️  [PERF] f64 mapping completed: {} records in {}ms", results.len(), mapping_start.elapsed().as_millis());

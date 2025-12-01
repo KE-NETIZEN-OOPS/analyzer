@@ -72,9 +72,16 @@ pub struct BatchJobRequest {
     pub wallet_addresses: Vec<String>,
     pub chain: String,
     pub max_transactions: Option<u32>,
-    /// Time range for transaction filtering (e.g., "1h", "7d", "1m")
+    /// Relative time range for transaction filtering (e.g., "1h", "7d", "1m")
     /// When provided, fetches ALL transactions within this period (ignores max_transactions)
+    /// Mutually exclusive with start_date/end_date
     pub time_range: Option<String>,
+    /// Custom date range start (ISO 8601 format, e.g., "2024-01-01T00:00:00Z")
+    /// Mutually exclusive with time_range
+    pub start_date: Option<String>,
+    /// Custom date range end (ISO 8601 format, e.g., "2024-12-31T23:59:59Z")
+    /// Mutually exclusive with time_range
+    pub end_date: Option<String>,
 }
 
 /// Response for batch job submission
@@ -377,6 +384,14 @@ pub struct AllResultsResponse {
     pub summary: AllResultsSummary,
 }
 
+/// Minimal token summary for frontend dynamic filtering
+/// Contains only the essential fields needed for ROI-based filtering
+#[derive(Debug, Serialize, Clone)]
+pub struct TokenResultSummary {
+    pub token_address: String,
+    pub roi_percentage: f64,
+}
+
 /// Simplified P&L result for list view
 #[derive(Debug, Serialize)]
 pub struct StoredPnLResultSummary {
@@ -403,6 +418,28 @@ pub struct StoredPnLResultSummary {
     pub transaction_limit_requested: Option<i32>,
     pub transactions_fetched: i32,
     pub was_transaction_limit_hit: bool,
+    // Copy-trading metrics
+    #[serde(default)]
+    pub expectancy_percentage: f64,
+    #[serde(default)]
+    pub median_loss_percentage: f64,
+    #[serde(default)]
+    pub skill_pnl_ratio: f64,
+    #[serde(default)]
+    pub median_roi_percentage: f64,
+    #[serde(default)]
+    pub avg_win_percentage: f64,
+    #[serde(default)]
+    pub avg_loss_percentage: f64,
+    #[serde(default)]
+    pub median_profit_usd: f64,
+    #[serde(default)]
+    pub top_1_pnl_usd: f64,
+    #[serde(default)]
+    pub token_win_rate_percentage: f64,
+    // Minimal token summaries for dynamic filtering (only token_address and roi_percentage)
+    #[serde(default)]
+    pub token_results: Vec<TokenResultSummary>,
 }
 
 /// Summary of all P&L results

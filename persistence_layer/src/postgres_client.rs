@@ -129,12 +129,26 @@ impl PostgresClient {
         let expectancy_percentage = portfolio_result.expectancy_percentage.to_string().parse::<f64>().unwrap_or(0.0);
         let median_loss_percentage = portfolio_result.median_loss_percentage.to_string().parse::<f64>().unwrap_or(0.0);
         let skill_pnl_ratio = portfolio_result.skill_pnl_ratio.to_string().parse::<f64>().unwrap_or(0.0);
-        let profitable_tokens_above_20pct = portfolio_result.profitable_tokens_above_20pct as i32;
         let median_roi_percentage = portfolio_result.median_roi_percentage.to_string().parse::<f64>().unwrap_or(0.0);
         let avg_win_percentage = portfolio_result.avg_win_percentage.to_string().parse::<f64>().unwrap_or(0.0);
         let avg_loss_percentage = portfolio_result.avg_loss_percentage.to_string().parse::<f64>().unwrap_or(0.0);
         let median_profit_usd = portfolio_result.median_profit_usd.to_string().parse::<f64>().unwrap_or(0.0);
         let top_1_pnl_usd = portfolio_result.top_1_pnl_usd.to_string().parse::<f64>().unwrap_or(0.0);
+        let token_win_rate_percentage = portfolio_result.token_win_rate_percentage.to_string().parse::<f64>().unwrap_or(0.0);
+
+        // Serialize minimal token summaries to JSON for database storage
+        // Converts Decimal roi_percentage to f64 for JSON compatibility
+        let token_summaries_for_db: Vec<crate::TokenResultSummary> = portfolio_result
+            .token_summaries
+            .iter()
+            .map(|summary| crate::TokenResultSummary {
+                token_address: summary.token_address.clone(),
+                roi_percentage: summary.roi_percentage.to_string().parse::<f64>().unwrap_or(0.0),
+            })
+            .collect();
+        // Use to_value() instead of to_string() so sqlx can convert to JSONB
+        let token_summary_json = serde_json::to_value(&token_summaries_for_db)
+            .map_err(PersistenceError::Serialization)?;
 
         // Clear existing data for this wallet and chain
         sqlx::query("DELETE FROM pnl_results WHERE wallet_address = $1 AND chain = $2")
@@ -156,9 +170,9 @@ impl PostgresClient {
             (wallet_address, chain, total_pnl_usd, realized_pnl_usd, unrealized_pnl_usd, total_trades, win_rate,
              tokens_analyzed, avg_hold_time_minutes, unique_tokens_count, active_days_count, roi_percentage, portfolio_json, analyzed_at, analysis_source, incomplete_trades_count,
              timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
-             expectancy_percentage, median_loss_percentage, skill_pnl_ratio, profitable_tokens_above_20pct, median_roi_percentage,
-             avg_win_percentage, avg_loss_percentage, median_profit_usd, top_1_pnl_usd)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+             expectancy_percentage, median_loss_percentage, skill_pnl_ratio, token_summary_array, median_roi_percentage,
+             avg_win_percentage, avg_loss_percentage, median_profit_usd, top_1_pnl_usd, token_win_rate_percentage)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
             "#
         )
         .bind(wallet_address)
@@ -184,12 +198,13 @@ impl PostgresClient {
         .bind(expectancy_percentage)
         .bind(median_loss_percentage)
         .bind(skill_pnl_ratio)
-        .bind(profitable_tokens_above_20pct)
+        .bind(token_summary_json)
         .bind(median_roi_percentage)
         .bind(avg_win_percentage)
         .bind(avg_loss_percentage)
         .bind(median_profit_usd)
         .bind(top_1_pnl_usd)
+        .bind(token_win_rate_percentage)
         .execute(&self.pool)
         .await
         .map_err(|e| PersistenceError::Connection(redis::RedisError::from(std::io::Error::new(
@@ -430,12 +445,13 @@ impl PostgresClient {
                        expectancy_percentage::float8 as expectancy_percentage,
                        median_loss_percentage::float8 as median_loss_percentage,
                        skill_pnl_ratio::float8 as skill_pnl_ratio,
-                       profitable_tokens_above_20pct,
+                       token_summary_array,
                        median_roi_percentage::float8 as median_roi_percentage,
                        avg_win_percentage::float8 as avg_win_percentage,
                        avg_loss_percentage::float8 as avg_loss_percentage,
                        median_profit_usd::float8 as median_profit_usd,
-                       top_1_pnl_usd::float8 as top_1_pnl_usd
+                       top_1_pnl_usd::float8 as top_1_pnl_usd,
+                       token_win_rate_percentage::float8 as token_win_rate_percentage
                 FROM pnl_results
                 WHERE chain = $1
                 ORDER BY analyzed_at DESC
@@ -462,12 +478,13 @@ impl PostgresClient {
                        expectancy_percentage::float8 as expectancy_percentage,
                        median_loss_percentage::float8 as median_loss_percentage,
                        skill_pnl_ratio::float8 as skill_pnl_ratio,
-                       profitable_tokens_above_20pct,
+                       token_summary_array,
                        median_roi_percentage::float8 as median_roi_percentage,
                        avg_win_percentage::float8 as avg_win_percentage,
                        avg_loss_percentage::float8 as avg_loss_percentage,
                        median_profit_usd::float8 as median_profit_usd,
-                       top_1_pnl_usd::float8 as top_1_pnl_usd
+                       top_1_pnl_usd::float8 as top_1_pnl_usd,
+                       token_win_rate_percentage::float8 as token_win_rate_percentage
                 FROM pnl_results
                 ORDER BY analyzed_at DESC
                 LIMIT $1 OFFSET $2
@@ -483,11 +500,21 @@ impl PostgresClient {
             )))
         })?;
 
-        // Parse rows - token_results will be fetched separately in detail view
+        // Parse rows with lightweight token summaries for dynamic filtering
         let mut results = Vec::new();
         for row in rows {
-            // No token extraction here - too expensive for list endpoint
-            let token_results = Vec::new();
+            // Parse token_summary_array JSONB column
+            // Read as serde_json::Value (sqlx will convert from JSONB) then deserialize
+            let token_results = match row.try_get::<Option<serde_json::Value>, _>("token_summary_array") {
+                Ok(Some(json_value)) => {
+                    serde_json::from_value::<Vec<crate::TokenResultSummary>>(json_value)
+                        .unwrap_or_else(|e| {
+                            warn!("Failed to parse token_summary_array: {}", e);
+                            Vec::new()
+                        })
+                }
+                _ => Vec::new(),
+            };
 
             let result = crate::StoredPortfolioPnLResultSummary {
                 wallet_address: row.get("wallet_address"),
@@ -514,13 +541,13 @@ impl PostgresClient {
                 expectancy_percentage: row.get::<Option<f64>, _>("expectancy_percentage").unwrap_or(0.0),
                 median_loss_percentage: row.get::<Option<f64>, _>("median_loss_percentage").unwrap_or(0.0),
                 skill_pnl_ratio: row.get::<Option<f64>, _>("skill_pnl_ratio").unwrap_or(0.0),
-                profitable_tokens_above_20pct: row.get::<Option<i32>, _>("profitable_tokens_above_20pct").map(|v| v as u32).unwrap_or(0),
                 median_roi_percentage: row.get::<Option<f64>, _>("median_roi_percentage").unwrap_or(0.0),
                 avg_win_percentage: row.get::<Option<f64>, _>("avg_win_percentage").unwrap_or(0.0),
                 avg_loss_percentage: row.get::<Option<f64>, _>("avg_loss_percentage").unwrap_or(0.0),
                 median_profit_usd: row.get::<Option<f64>, _>("median_profit_usd").unwrap_or(0.0),
                 top_1_pnl_usd: row.get::<Option<f64>, _>("top_1_pnl_usd").unwrap_or(0.0),
-                // Token-level breakdown for dynamic filtering
+                token_win_rate_percentage: row.get::<Option<f64>, _>("token_win_rate_percentage").unwrap_or(0.0),
+                // Minimal token summaries for dynamic filtering
                 token_results,
             };
             results.push(result);

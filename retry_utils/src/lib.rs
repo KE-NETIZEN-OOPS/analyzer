@@ -2,6 +2,9 @@ use std::future::Future;
 use std::time::Duration;
 use tracing::{debug, warn, error};
 
+mod rate_limiter;
+pub use rate_limiter::RateLimiter;
+
 /// Classification of errors for retry strategy
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryableError {

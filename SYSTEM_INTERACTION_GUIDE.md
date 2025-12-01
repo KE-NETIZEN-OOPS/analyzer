@@ -580,19 +580,22 @@ The batch P&L analysis API supports the following parameters:
 |-----------|------|----------|---------|---------|
 | `wallet_addresses` | Array<String> | Yes | Wallet addresses to analyze | `["ARZfRQg..."]` |
 | `chain` | String | Yes | Blockchain network | `"solana"` |
-| `time_range` | String | No | Time period to analyze | `"7d"`, `"1h"`, `"30d"` |
+| `time_range` | String | No | Relative time period to analyze | `"7d"`, `"1h"`, `"30d"` |
 | `max_transactions` | u32 | No | Transaction limit per wallet | `200`, `1000`, `5000` |
+| `start_date` | String | No | Custom date range start (ISO 8601) | `"2024-06-01T00:00:00Z"` |
+| `end_date` | String | No | Custom date range end (ISO 8601, defaults to now) | `"2024-12-01T00:00:00Z"` |
 
 ### Transaction Fetching Modes
 
-The system supports **4 distinct fetching modes** based on which parameters are provided:
+The system supports **5 distinct fetching modes** based on which parameters are provided:
 
 | Mode | Parameters | Behavior | Use Case |
 |------|------------|----------|----------|
 | **Default** | Neither specified | Fetches exactly 1000 transactions | General analysis, backward compatible |
 | **Time-Only** | `time_range` only | Fetches ALL transactions in period (no limit) | Complete period analysis |
 | **Limit-Only** | `max_transactions` only | Fetches exact transaction count | Quick analysis, cost control |
-| **Hybrid** | Both specified | Stops at whichever comes first | Flexible control with cost cap |
+| **Hybrid** | Both `time_range` + `max_transactions` | Stops at whichever comes first | Flexible control with cost cap |
+| **Custom Date** | `start_date` (+ optional `end_date`) | Fetches transactions in exact date range | Historical analysis with specific dates |
 
 ### Supported Time Ranges
 
@@ -611,8 +614,56 @@ When using the `time_range` parameter, the following formats are supported:
 - **Default Mode** (no parameters) enforces exactly 1000 transactions for backward compatibility
 - **Time-Only Mode** fetches ALL transactions in the period (no transaction limit)
 - **Limit-Only Mode** fetches the exact number specified
+- **Custom Date Mode** and `time_range` are mutually exclusive - use one or the other
 - Results include metadata showing which limit was hit (timeframe vs transaction count)
 - Maximum allowed time range is 2 years
+
+### Custom Date Range
+
+For precise historical analysis, use `start_date` with optional `end_date` (ISO 8601 format):
+
+#### Analyze From Specific Date to Now
+```bash
+curl -X POST http://localhost:8080/api/pnl/batch/run \
+  -H "Content-Type: application/json" \
+  -d '{
+    "wallet_addresses": ["0x35afd75700205979e55d477ac7f608f6300adfaf"],
+    "chain": "base",
+    "start_date": "2024-11-01T00:00:00Z"
+  }'
+```
+*Note: When `end_date` is omitted, it defaults to the current time.*
+
+#### Analyze Specific Date Range
+```bash
+curl -X POST http://localhost:8080/api/pnl/batch/run \
+  -H "Content-Type: application/json" \
+  -d '{
+    "wallet_addresses": ["0x35afd75700205979e55d477ac7f608f6300adfaf"],
+    "chain": "base",
+    "start_date": "2024-06-01T00:00:00Z",
+    "end_date": "2024-12-01T00:00:00Z"
+  }'
+```
+
+#### Custom Date Range + Transaction Limit
+```bash
+curl -X POST http://localhost:8080/api/pnl/batch/run \
+  -H "Content-Type: application/json" \
+  -d '{
+    "wallet_addresses": ["0x35afd75700205979e55d477ac7f608f6300adfaf"],
+    "chain": "base",
+    "start_date": "2024-06-01T00:00:00Z",
+    "max_transactions": 500
+  }'
+```
+*Fetches up to 500 transactions from June 1, 2024 to now.*
+
+**Custom Date Notes:**
+- Dates must be in ISO 8601 format: `YYYY-MM-DDTHH:mm:ssZ`
+- `end_date` must be after `start_date` (if both provided)
+- Maximum date range is 2 years
+- Cannot combine with `time_range` parameter
 
 ### Batch Results Endpoints
 

@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use retry_utils::RateLimiter;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
@@ -161,11 +162,15 @@ impl BatchJob {
         chain: String,
         time_range: Option<String>,
         max_transactions: Option<u32>,
+        start_date: Option<String>,
+        end_date: Option<String>,
     ) -> Self {
-        // Store max_transactions and time_range in filters JSON for PostgreSQL storage
+        // Store all time parameters in filters JSON for PostgreSQL storage
         let filters = serde_json::json!({
             "max_transactions": max_transactions,
-            "time_range": time_range
+            "time_range": time_range,
+            "start_date": start_date,
+            "end_date": end_date
         });
 
         Self {
@@ -195,6 +200,22 @@ impl BatchJob {
     pub fn get_time_range(&self) -> Option<String> {
         self.filters
             .get("time_range")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    /// Get start_date from filters JSON (ISO 8601 format)
+    pub fn get_start_date(&self) -> Option<String> {
+        self.filters
+            .get("start_date")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    /// Get end_date from filters JSON (ISO 8601 format)
+    pub fn get_end_date(&self) -> Option<String> {
+        self.filters
+            .get("end_date")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
     }
@@ -253,7 +274,8 @@ pub struct JobOrchestrator {
     config: SystemConfig,
     zerion_client: Option<ZerionClient>,
     zerion_balance_fetcher: Option<ZerionBalanceFetcher>,
-    birdeye_client: Option<dex_client::BirdEyeClient>,
+    birdeye_client: Option<dex_client::BirdEyeClient>, // For historical prices only
+    jupiter_price_client: Option<Arc<dex_client::JupiterPriceClient>>, // For current prices
     persistence_client: Arc<PersistenceClient>,
     running_jobs: Arc<Mutex<HashMap<Uuid, PnLJob>>>,
     running_token_analysis_jobs: Arc<Mutex<HashMap<Uuid, TokenAnalysisJob>>>,
@@ -323,6 +345,24 @@ impl JobOrchestrator {
             None
         };
 
+        // Initialize Jupiter Price API client for current token prices
+        let jupiter_price_client = match dex_client::JupiterPriceClient::new(
+            config.jupiter.price_api_url.clone(),
+            config.jupiter.rate_limit_delay_ms,
+            config.jupiter.max_retry_delay_ms,
+            config.jupiter.non_recoverable_retry_attempts,
+            config.jupiter.non_recoverable_retry_delay_ms,
+        ) {
+            Ok(client) => {
+                info!("Jupiter Price API client initialized successfully for current price fetching");
+                Some(Arc::new(client))
+            }
+            Err(e) => {
+                error!("Failed to initialize Jupiter Price API client: {} - P&L analysis will fail without current prices", e);
+                None
+            }
+        };
+
         // Generate unique instance ID using hostname and process ID
         let instance_id = format!(
             "{}:{}:{}",
@@ -338,6 +378,7 @@ impl JobOrchestrator {
             zerion_client,
             zerion_balance_fetcher,
             birdeye_client,
+            jupiter_price_client,
             persistence_client,
             running_jobs: Arc::new(Mutex::new(HashMap::new())),
             running_token_analysis_jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -652,6 +693,8 @@ impl JobOrchestrator {
         chain: String,
         time_range: Option<String>,
         max_transactions: Option<u32>,
+        start_date: Option<String>,
+        end_date: Option<String>,
     ) -> Result<Uuid> {
         // Normalize chain parameter for Zerion API compatibility
         let original_chain = chain.clone();
@@ -665,7 +708,14 @@ impl JobOrchestrator {
             );
         }
 
-        let batch_job = BatchJob::new(wallet_addresses.clone(), normalized_chain, time_range, max_transactions);
+        let batch_job = BatchJob::new(
+            wallet_addresses.clone(),
+            normalized_chain,
+            time_range,
+            max_transactions,
+            start_date,
+            end_date,
+        );
         let job_id = batch_job.id;
 
         // Store batch job in PostgreSQL
@@ -710,7 +760,7 @@ impl JobOrchestrator {
 
         // Load job from PostgreSQL and update status to Running
         info!("📋 Loading batch job details from database...");
-        let (wallet_addresses, chain, time_range, max_transactions) = {
+        let (wallet_addresses, chain, time_range, max_transactions, start_date, end_date) = {
             let persistence_client = &self.persistence_client;
             let persistent_job = persistence_client
                 .get_batch_job(&job_id.to_string())
@@ -721,10 +771,13 @@ impl JobOrchestrator {
 
             let mut job = BatchJob::from_persistence_batch_job(persistent_job)?;
             info!(
-                "✅ Job loaded successfully - Chain: {}, Wallets: {}, Max Transactions: {:?}",
+                "✅ Job loaded successfully - Chain: {}, Wallets: {}, Max Transactions: {:?}, Time Range: {:?}, Custom Dates: {:?} to {:?}",
                 job.chain,
                 job.wallet_addresses.len(),
-                job.get_max_transactions()
+                job.get_max_transactions(),
+                job.get_time_range(),
+                job.get_start_date(),
+                job.get_end_date()
             );
 
             job.status = JobStatus::Running;
@@ -743,6 +796,8 @@ impl JobOrchestrator {
                 job.chain.clone(),
                 job.get_time_range(),
                 job.get_max_transactions(),
+                job.get_start_date(),
+                job.get_end_date(),
             )
         };
 
@@ -768,6 +823,8 @@ impl JobOrchestrator {
             let wallet_clone = wallet.clone();
             let chain_clone = chain.clone();
             let time_range_clone = time_range.clone();
+            let start_date_clone = start_date.clone();
+            let end_date_clone = end_date.clone();
             let semaphore = self.wallet_semaphore.clone();
             let self_clone = self.clone();
 
@@ -782,7 +839,14 @@ impl JobOrchestrator {
                 let timeout_duration = Duration::from_secs(7200);
                 let result = match tokio::time::timeout(
                     timeout_duration,
-                    self_clone.process_single_wallet(&wallet_clone, &chain_clone, time_range_clone.as_deref(), max_transactions)
+                    self_clone.process_single_wallet(
+                        &wallet_clone,
+                        &chain_clone,
+                        time_range_clone.as_deref(),
+                        max_transactions,
+                        start_date_clone.as_deref(),
+                        end_date_clone.as_deref(),
+                    )
                 ).await {
                     Ok(Ok((report, incomplete_count))) => {
                         let elapsed = wallet_start_time.elapsed();
@@ -1089,6 +1153,8 @@ impl JobOrchestrator {
                     &pair.chain,
                     None, // time_range not supported in continuous mode yet
                     max_transactions,
+                    None, // start_date not supported in continuous mode
+                    None, // end_date not supported in continuous mode
                 )
                 .await?
             }
@@ -1120,10 +1186,12 @@ impl JobOrchestrator {
         chain: &str,
         time_range: Option<&str>,
         max_transactions: Option<u32>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
     ) -> Result<(PortfolioPnLResult, u32)> {
         info!(
-            "🔍 Starting P&L analysis for wallet: {} on chain: {} (max_txs: {:?})",
-            wallet_address, chain, max_transactions
+            "🔍 Starting P&L analysis for wallet: {} on chain: {} (max_txs: {:?}, time_range: {:?}, custom_dates: {:?} to {:?})",
+            wallet_address, chain, max_transactions, time_range, start_date, end_date
         );
 
         // Route to appropriate client based on chain - all chains now supported
@@ -1134,7 +1202,7 @@ impl JobOrchestrator {
                     "🦋 Using Zerion for Solana P&L analysis of wallet: {}",
                     wallet_address
                 );
-                self.process_single_wallet_with_zerion(wallet_address, chain, time_range, max_transactions)
+                self.process_single_wallet_with_zerion(wallet_address, chain, time_range, max_transactions, start_date, end_date)
                     .await
             }
             "ethereum" | "base" | "bsc" | "binance-smart-chain" => {
@@ -1143,7 +1211,7 @@ impl JobOrchestrator {
                     "🦋 Using Zerion-only for EVM chain {} P&L analysis of wallet: {}",
                     chain, wallet_address
                 );
-                self.process_single_wallet_with_zerion(wallet_address, chain, time_range, max_transactions)
+                self.process_single_wallet_with_zerion(wallet_address, chain, time_range, max_transactions, start_date, end_date)
                     .await
             }
             _ => {
@@ -1184,11 +1252,13 @@ impl JobOrchestrator {
         chain: &str, // Chain to analyze (solana, ethereum, base, bsc)
         time_range: Option<&str>,
         max_transactions: Option<u32>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
     ) -> Result<(PortfolioPnLResult, u32)> {
         let step_start = std::time::Instant::now();
         info!(
-            "🦋 Starting Zerion P&L analysis for wallet: {} on chain: {}",
-            wallet_address, chain
+            "🦋 Starting Zerion P&L analysis for wallet: {} on chain: {} (time_range: {:?}, custom_dates: {:?} to {:?})",
+            wallet_address, chain, time_range, start_date, end_date
         );
 
         let zerion_client = self.zerion_client.as_ref().ok_or_else(|| {
@@ -1216,6 +1286,8 @@ impl JobOrchestrator {
                 time_range,
                 Some(max_total_transactions as usize),
                 Some(chain),
+                start_date,
+                end_date,
             )
             .await?;
         let history_elapsed = history_start.elapsed();
@@ -1227,7 +1299,10 @@ impl JobOrchestrator {
             fetch_metadata.stopped_reason
         );
 
-        if let Some(time_range) = time_range {
+        if start_date.is_some() && end_date.is_some() {
+            info!("✅ Step 1 completed in {:.2}s: Found {} transactions for wallet {} within custom date range with embedded prices",
+                  history_elapsed.as_secs_f64(), zerion_transactions.len(), wallet_address);
+        } else if let Some(time_range) = time_range {
             info!("✅ Step 1 completed in {:.2}s: Found {} transactions for wallet {} within {} time period with embedded prices",
                   history_elapsed.as_secs_f64(), zerion_transactions.len(), wallet_address, time_range);
         } else {
@@ -1247,70 +1322,10 @@ impl JobOrchestrator {
         }
 
 
-        // Step 2: Fetch current prices for unrealized P&L
-        info!("💲 Step 2a/3: Fetching current prices from BirdEye for unrealized P&L...");
-
-        // Fetch current prices from BirdEye and convert f64 to Decimal
-        // SCOPED BLOCK for early RAII cleanup of token_addresses vector
-        let current_prices = {
-            // Extract unique token addresses from transactions
-            let mut token_addresses: Vec<String> = Vec::new();
-            for tx in &zerion_transactions {
-                for transfer in &tx.attributes.transfers {
-                    if let Some(fungible_info) = &transfer.fungible_info {
-                        // Get the token address for the current chain
-                        for implementation in &fungible_info.implementations {
-                            if implementation.chain_id.to_lowercase() == chain.to_lowercase() {
-                                if let Some(address) = &implementation.address {
-                                    if !token_addresses.contains(address) {
-                                        token_addresses.push(address.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            info!("📊 Found {} unique tokens to fetch prices for", token_addresses.len());
-
-            // Fetch prices and let token_addresses drop at end of this scope
-            if let Some(birdeye_client) = &self.birdeye_client {
-                match birdeye_client.get_current_prices(&token_addresses, &chain).await {
-                    Ok(prices) => {
-                        // Convert HashMap<String, f64> to HashMap<String, Decimal>
-                        let decimal_prices: HashMap<String, Decimal> = prices
-                            .into_iter()
-                            .filter_map(|(addr, price)| {
-                                Decimal::try_from(price).ok().map(|decimal_price| (addr, decimal_price))
-                            })
-                            .collect();
-                        info!("✅ Successfully fetched {} current prices from BirdEye", decimal_prices.len());
-                        decimal_prices
-                    }
-                    Err(e) => {
-                        error!("❌ CRITICAL: BirdEye price fetch failed after all retries: {}", e);
-                        return Err(OrchestratorError::PriceFetchFailed(
-                            format!("BirdEye current prices unavailable: {}", e)
-                        ));
-                    }
-                }
-            } else {
-                error!("❌ CRITICAL: BirdEye client not configured, cannot fetch current prices");
-                return Err(OrchestratorError::Config(
-                    "BirdEye client not available for price fetching".to_string()
-                ));
-            }
-            // token_addresses dropped here automatically at end of scope (~KB freed)
-        };
-
-        // Step 2b: Calculate P&L using Zerion transactions
-        // Note: Unrealized P&L now uses remaining positions from FIFO matching,
-        // not external portfolio data. This ensures we only calculate P&L on analyzed tokens.
-        info!(
-            "🧮 Step 2b/3: Calculating P&L from {} Zerion transactions with {} current prices...",
-            zerion_transactions.len(),
-            current_prices.len()
+        // ISSUE 1 FIX: Two-pass approach - Calculate P&L FIRST (realized only),
+        // then fetch prices ONLY for tokens with remaining positions
+        info!("🧮 Step 2/4: Calculating P&L from {} Zerion transactions (realized P&L only, no prices yet)...",
+            zerion_transactions.len()
         );
 
         let pnl_start = std::time::Instant::now();
@@ -1318,15 +1333,14 @@ impl JobOrchestrator {
             .calculate_pnl_with_zerion_transactions(
                 wallet_address,
                 zerion_transactions,
-                current_prices,
                 chain,
                 fetch_metadata,  // Pass metadata to inner function
             )
             .await?;
         let pnl_elapsed = pnl_start.elapsed();
 
-        // Note: token_addresses already dropped at end of scoped block above (~KB freed)
-        // Note: current_prices already moved into calculate_pnl_with_zerion_transactions
+        // ISSUE 1 FIX: Current prices are now fetched INSIDE calculate_pnl_with_zerion_transactions
+        // after P&L calculation, only for tokens with remaining positions (two-pass approach)
 
         let total_elapsed = step_start.elapsed();
         info!(
@@ -1340,18 +1354,18 @@ impl JobOrchestrator {
         Ok((report, incomplete_trades_count))
     }
 
-    /// Calculate P&L using Zerion transactions with embedded prices + Zerion current prices
+    /// Calculate P&L using Zerion transactions with embedded prices
+    /// ISSUE 1 FIX: Current prices are fetched AFTER P&L calculation, only for tokens with remaining positions
     /// Returns (PortfolioPnLResult, incomplete_trades_count)
     async fn calculate_pnl_with_zerion_transactions(
         &self,
         wallet_address: &str,
         zerion_transactions: Vec<zerion_client::ZerionTransaction>,
-        current_prices: HashMap<String, Decimal>,
-        chain: &str, // Chain identifier for BirdEye historical price enrichment
+        chain: &str, // Chain identifier for BirdEye historical price enrichment and Jupiter price fetching
         fetch_metadata: zerion_client::FetchMetadata, // Transaction fetch metadata for populating result
     ) -> Result<(PortfolioPnLResult, u32)> {
-        info!("🚀 Starting Zerion P&L calculation with {} current prices for wallet: {} with {} transactions",
-              current_prices.len(), wallet_address, zerion_transactions.len());
+        info!("🚀 Starting Zerion P&L calculation for wallet: {} with {} transactions (ISSUE 1 FIX: prices fetched after FIFO)",
+              wallet_address, zerion_transactions.len());
 
         let zerion_client = self.zerion_client.as_ref().ok_or_else(|| {
             OrchestratorError::Config("Zerion client not initialized".to_string())
@@ -1426,7 +1440,12 @@ impl JobOrchestrator {
                     }
                 }
                 Err(e) => {
-                    warn!("⚠️  BirdEye enrichment failed: {} - continuing with non-enriched data", e);
+                    // ISSUE 2 FIX: Fail analysis on enrichment errors instead of continuing with incomplete data
+                    error!("❌ CRITICAL: Historical price enrichment failed: {}", e);
+                    return Err(OrchestratorError::JobExecution(format!(
+                        "Historical price enrichment failed for wallet {}: {} - Cannot proceed with incomplete price data",
+                        wallet_address, e
+                    )));
                 }
             }
         }
@@ -1463,9 +1482,13 @@ impl JobOrchestrator {
             events_by_token.len()
         );
 
-        // Step 4: Calculate portfolio totals using the engine's method
+        // Start timer for P&L calculation
+        let pnl_calc_start = std::time::Instant::now();
+
+        // Step 3: Calculate portfolio totals using the engine's method (NO PRICES YET - realized P&L only)
+        // ISSUE 1 FIX: Pass None for prices - will fetch later only for tokens with remaining positions
         let mut portfolio_result = pnl_engine
-            .calculate_portfolio_pnl(events_by_token, Some(current_prices))
+            .calculate_portfolio_pnl(events_by_token, None)
             .map_err(|e| {
                 OrchestratorError::PnL(format!("Portfolio P&L calculation failed: {}", e))
             })?;
@@ -1474,7 +1497,52 @@ impl JobOrchestrator {
         drop(zerion_transactions);  // Free original transaction data (~2MB)
         // Note: financial_events already moved into events_by_token loop (line 1372)
         // Note: events_by_token already consumed by calculate_portfolio_pnl
-        // Note: current_prices already consumed by calculate_portfolio_pnl
+
+        info!("✅ Step 2/4 completed in {:.2}s: P&L calculation finished (realized P&L only)", pnl_calc_start.elapsed().as_secs_f64());
+
+        // ISSUE 1 FIX: Step 3/4 - Extract tokens needing current prices (only those with remaining positions)
+        info!("💲 Step 3/4: Extracting tokens needing current prices...");
+        let tokens_needing_prices = portfolio_result.extract_tokens_needing_prices();
+
+        if !tokens_needing_prices.is_empty() {
+            info!("📊 Found {} tokens with remaining positions - fetching current prices from Jupiter", tokens_needing_prices.len());
+
+            // ISSUE 1 FIX: Step 4/4 - Fetch prices ONLY for tokens with remaining positions
+            let current_prices = if let Some(jupiter_client) = &self.jupiter_price_client {
+                match jupiter_client.get_current_prices(&tokens_needing_prices, &chain).await {
+                    Ok(prices) => {
+                        // Convert HashMap<String, f64> to HashMap<String, Decimal>
+                        let decimal_prices: HashMap<String, Decimal> = prices
+                            .into_iter()
+                            .filter_map(|(addr, price)| {
+                                Decimal::try_from(price).ok().map(|decimal_price| (addr, decimal_price))
+                            })
+                            .collect();
+                        info!("✅ Successfully fetched {} current prices from Jupiter", decimal_prices.len());
+                        decimal_prices
+                    }
+                    Err(e) => {
+                        error!("❌ CRITICAL: Jupiter price fetch failed after all retries: {}", e);
+                        return Err(OrchestratorError::PriceFetchFailed(
+                            format!("Jupiter current prices unavailable: {}", e)
+                        ));
+                    }
+                }
+            } else {
+                error!("❌ CRITICAL: Jupiter Price API client not configured, cannot fetch current prices");
+                return Err(OrchestratorError::Config(
+                    "Jupiter Price API client not available for price fetching".to_string()
+                ));
+            };
+
+            // Recalculate unrealized P&L with the fetched prices
+            info!("🔄 Recalculating unrealized P&L with {} fetched prices...", current_prices.len());
+            portfolio_result.recalculate_unrealized_pnl(&current_prices);
+        } else {
+            info!("ℹ️  No tokens with remaining positions - skipping price fetch (all positions closed)");
+        }
+
+        info!("✅ Step 3-4/4 completed: Price fetching and unrealized P&L calculation finished");
 
         // Populate transaction fetch metadata into the result
         portfolio_result.timeframe_requested = fetch_metadata.time_range_requested;
@@ -2032,11 +2100,12 @@ impl JobOrchestrator {
         info!("📊 Deduplication: {} total requests → {} unique requests (saved {} duplicate API calls)",
             skipped.len(), initial_unique_count, duplicate_savings);
 
-        // Phase 2: Iterative parallel fetching with rate limit retry
+        // Phase 2: Iterative parallel fetching with time-bucket rate limiting
         let start_time = std::time::Instant::now();
-        let semaphore = Arc::new(Semaphore::new(15)); // 15 concurrent requests (15 RPS)
-        let min_request_interval = Duration::from_millis(67); // ~15 RPS (1000ms / 15 = 66.67ms)
+        let rate_limiter = Arc::new(RateLimiter::new(12)); // 12 RPS (safe under 15 RPS limit)
         let max_iterations = 5;
+
+        info!("🚦 Rate limiter configured: max 12 requests per second (safe margin under 15 RPS limit)");
 
         let mut price_lookup: HashMap<(String, i64), f64> = HashMap::new();
         let mut remaining_requests: Vec<(String, i64)> = unique_requests_map.keys().cloned().collect();
@@ -2050,29 +2119,27 @@ impl JobOrchestrator {
             }
 
             let requests_this_round = remaining_requests.len();
-            info!("🔄 Iteration {}/{}: Processing {} requests in parallel (15 RPS)...",
+            info!("🔄 Iteration {}/{}: Processing {} requests with rate limiter (12 RPS)...",
                   iteration + 1, max_iterations, requests_this_round);
 
             // Create futures for remaining requests
             let futures: Vec<_> = remaining_requests.iter().map(|(token_mint, unix_timestamp)| {
-                let sem = semaphore.clone();
+                let limiter = rate_limiter.clone();
                 let client = birdeye_client.clone();
                 let token_mint = token_mint.clone();
                 let unix_timestamp = *unix_timestamp;
                 let chain = birdeye_chain.clone();
 
                 async move {
-                    let _permit = sem.acquire().await.unwrap();
+                    // Acquire rate limit permission (blocks if at limit)
+                    limiter.acquire().await;
 
-                    // Fetch historical price
+                    // Make request immediately after acquiring permission
                     let result = client.get_historical_price_unix(
                         &token_mint,
                         unix_timestamp,
                         Some(&chain),
                     ).await;
-
-                    // Rate limiting: sleep to maintain ~15 RPS
-                    tokio::time::sleep(min_request_interval).await;
 
                     ((token_mint, unix_timestamp), result)
                 }
@@ -2130,8 +2197,13 @@ impl JobOrchestrator {
         }
 
         let total_failures = final_rate_limit_failures as u32 + total_non_rate_limit_failures;
+        let total_requests = initial_unique_count;
+        let actual_rps = total_requests as f64 / total_duration.as_secs_f64();
+
         info!("📊 Final enrichment results: {} successful, {} failed (rate limit: {}, other: {})",
             total_success_count, total_failures, final_rate_limit_failures, total_non_rate_limit_failures);
+        info!("⚡ Enrichment performance: {} requests in {:.2}s (actual rate: {:.2} RPS, target: 12 RPS)",
+            total_requests, total_duration.as_secs_f64(), actual_rps);
 
         // Phase 3: Create enriched events for ALL original requests (including duplicates)
         // === ENHANCED: Group by transaction to calculate multi-hop swap_input fields ===
@@ -2410,6 +2482,7 @@ impl Clone for JobOrchestrator {
             zerion_client: self.zerion_client.clone(),
             zerion_balance_fetcher: self.zerion_balance_fetcher.clone(),
             birdeye_client: self.birdeye_client.clone(),
+            jupiter_price_client: self.jupiter_price_client.clone(),
             persistence_client: self.persistence_client.clone(),
             running_jobs: self.running_jobs.clone(),
             running_token_analysis_jobs: self.running_token_analysis_jobs.clone(),

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::{debug, info, warn};
 
 use crate::new_parser::{NewEventType, NewFinancialEvent};
@@ -150,6 +150,14 @@ pub struct TokenPnLResult {
     pub remaining_received_quantity: Decimal,
 }
 
+/// Minimal token summary for database storage and frontend filtering
+/// Contains only the essential fields needed for ROI-based filtering
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenSummaryForDb {
+    pub token_address: String,
+    pub roi_percentage: Decimal,
+}
+
 /// Portfolio-level P&L results
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortfolioPnLResult {
@@ -171,6 +179,9 @@ pub struct PortfolioPnLResult {
     #[serde(default)]
     pub losing_trades: u32,
     pub overall_win_rate_percentage: Decimal,
+    /// Token-by-token win rate (percentage of tokens with positive P&L)
+    #[serde(default)]
+    pub token_win_rate_percentage: Decimal,
     pub avg_hold_time_minutes: Decimal,
 
     /// Number of tokens analyzed
@@ -219,6 +230,151 @@ pub struct PortfolioPnLResult {
     /// Whether the transaction limit was hit before timeframe exhausted
     #[serde(default)]
     pub was_transaction_limit_hit: bool,
+
+    /// Copy-trading metrics
+    /// Expectancy percentage: (Winrate × AvgWin%) + ((1-Winrate) × AvgLoss%)
+    #[serde(default)]
+    pub expectancy_percentage: Decimal,
+    /// Median loss percentage across all losing tokens
+    #[serde(default)]
+    pub median_loss_percentage: Decimal,
+    /// Skill P&L ratio: (TotalPnL - Top1PnL) / TotalPnL
+    #[serde(default)]
+    pub skill_pnl_ratio: Decimal,
+    /// Median ROI percentage across all tokens
+    #[serde(default)]
+    pub median_roi_percentage: Decimal,
+    /// Average win percentage
+    #[serde(default)]
+    pub avg_win_percentage: Decimal,
+    /// Average loss percentage
+    #[serde(default)]
+    pub avg_loss_percentage: Decimal,
+    /// Median profit amount in USD (only profitable trades)
+    #[serde(default)]
+    pub median_profit_usd: Decimal,
+    /// Top 1 P&L in USD (largest single token profit)
+    #[serde(default)]
+    pub top_1_pnl_usd: Decimal,
+
+    /// Minimal token summaries for database storage and frontend filtering
+    /// Contains only token_address and roi_percentage for each token
+    #[serde(default)]
+    pub token_summaries: Vec<TokenSummaryForDb>,
+}
+
+/// Helper struct for copy-trading metrics calculation
+#[derive(Debug, Clone)]
+struct CopyTradingMetrics {
+    expectancy: Decimal,
+    median_loss: Decimal,
+    skill_pnl_ratio: Decimal,
+    median_roi: Decimal,
+    avg_win: Decimal,
+    avg_loss: Decimal,
+    median_profit: Decimal,
+    top_1_pnl: Decimal,
+}
+
+/// Helper function to calculate median of a sorted vector
+fn calculate_median(sorted_values: &[Decimal]) -> Decimal {
+    if sorted_values.is_empty() {
+        return Decimal::ZERO;
+    }
+
+    let len = sorted_values.len();
+    if len % 2 == 1 {
+        // Odd number of elements - return middle element
+        sorted_values[len / 2]
+    } else {
+        // Even number of elements - return average of two middle elements
+        (sorted_values[len / 2 - 1] + sorted_values[len / 2]) / Decimal::TWO
+    }
+}
+
+/// Implementation for PortfolioPnLResult
+impl PortfolioPnLResult {
+    /// Recalculate unrealized P&L using new current prices (ISSUE 1 FIX: Two-pass approach)
+    /// This method is called AFTER initial P&L calculation (with realized P&L only)
+    /// to update unrealized P&L for tokens with remaining positions
+    pub fn recalculate_unrealized_pnl(&mut self, current_prices: &HashMap<String, Decimal>) {
+        info!(
+            "🔄 Recalculating unrealized P&L for {} tokens with {} prices",
+            self.token_results.len(),
+            current_prices.len()
+        );
+
+        let mut total_unrealized = Decimal::ZERO;
+        let mut tokens_with_prices = 0usize;
+        let mut tokens_without_prices = 0usize;
+
+        // Update each token's unrealized P&L
+        for token_pnl in &mut self.token_results {
+            if let Some(position) = &token_pnl.remaining_position {
+                // Only calculate if there's a remaining position
+                if position.bought_quantity > Decimal::ZERO {
+                    if let Some(&current_price) = current_prices.get(&token_pnl.token_address) {
+                        // Calculate unrealized P&L: (current_price - avg_cost) × remaining_bought_quantity
+                        let unrealized = (current_price - position.avg_cost_basis_usd) * position.bought_quantity;
+
+                        token_pnl.total_unrealized_pnl_usd = unrealized;
+                        token_pnl.total_pnl_usd = token_pnl.total_realized_pnl_usd + unrealized;
+                        total_unrealized += unrealized;
+                        tokens_with_prices += 1;
+
+                        debug!(
+                            "  ✓ {} unrealized P&L: ${:.2} (price ${:.6}, qty {}, cost ${:.6})",
+                            token_pnl.token_symbol,
+                            unrealized,
+                            current_price,
+                            position.bought_quantity,
+                            position.avg_cost_basis_usd
+                        );
+                    } else {
+                        tokens_without_prices += 1;
+                        warn!(
+                            "  ⚠️  No current price available for {} - unrealized P&L remains $0",
+                            token_pnl.token_symbol
+                        );
+                    }
+                }
+            }
+        }
+
+        // Update portfolio-level unrealized P&L
+        self.total_unrealized_pnl_usd = total_unrealized;
+        self.total_pnl_usd = self.total_realized_pnl_usd + total_unrealized;
+
+        info!(
+            "✅ Unrealized P&L recalculation complete: ${:.2} total ({} tokens with prices, {} without)",
+            total_unrealized,
+            tokens_with_prices,
+            tokens_without_prices
+        );
+    }
+
+    /// Extract token addresses with remaining positions (ISSUE 1 FIX: Two-pass approach)
+    /// Returns a HashSet of token addresses that need current prices for unrealized P&L
+    pub fn extract_tokens_needing_prices(&self) -> HashSet<String> {
+        let mut tokens = HashSet::new();
+
+        for token_pnl in &self.token_results {
+            // Only need prices for tokens with remaining bought positions
+            if let Some(position) = &token_pnl.remaining_position {
+                if position.bought_quantity > Decimal::ZERO {
+                    tokens.insert(token_pnl.token_address.clone());
+                }
+            }
+        }
+
+        info!(
+            "📋 Extracted {} tokens needing current prices (out of {} total tokens)",
+            tokens.len(),
+            self.token_results.len()
+        );
+
+        tokens
+    }
 }
 
 /// P&L Engine Module
@@ -246,87 +402,19 @@ impl NewPnLEngine {
         }
     }
 
+    /// Check if a token address is an exchange currency (used for trading, not investment)
+    /// This prevents exchange currencies from being processed through P&L calculation
+    /// Delegates to shared currency_utils module for consistency across codebase
+    fn is_exchange_currency_address(token_address: &str) -> bool {
+        crate::currency_utils::is_exchange_currency_address(token_address)
+    }
+
+    /// Legacy function kept for backward compatibility in copy-trading metrics
     /// Check if a token is an exchange currency (used for trading, not investment)
     /// This prevents double-counting in portfolio totals across all supported chains
+    #[allow(dead_code)]
     fn is_exchange_currency_token(token_result: &TokenPnLResult) -> bool {
-        // Debug: Log the token being checked
-        debug!(
-            "🔍 Checking if {} ({}) is an exchange currency",
-            token_result.token_symbol,
-            token_result.token_address
-        );
-
-        // Check if this is an exchange currency based on trading patterns:
-        // 1. All trades have very short hold times (1-2 seconds = phantom trades)
-        // 2. All trades have $0 P&L (phantom buy-sell pairs)
-
-        let is_phantom_pattern = token_result.avg_hold_time_minutes < Decimal::new(1, 1) && // 0.1 minutes = 6 seconds avg
-            token_result.total_realized_pnl_usd.abs() < Decimal::new(1, 2) && // 0.01 = ~$0 P&L
-            token_result.total_trades > 0;
-
-        debug!(
-            "   Phantom pattern check: avg_hold_time={:.2}min, pnl=${:.4}, trades={} => {}",
-            token_result.avg_hold_time_minutes,
-            token_result.total_realized_pnl_usd,
-            token_result.total_trades,
-            is_phantom_pattern
-        );
-
-        // Also check for known exchange currency addresses across chains
-        // NOTE: SOL has multiple address formats in the wild, so we check all variations
-        let is_known_exchange_currency = matches!(
-            token_result.token_address.as_str(),
-            // Solana - Native & Stablecoins
-            "So11111111111111111111111111111111111111112" |  // SOL (native, full base58)
-            "11111111111111111111111111111111" |             // SOL (32 ones, truncated format)
-            "11111111111111111111111111111112" |             // SOL (base58 decoded variant)
-            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" | // USDT
-            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" | // USDC
-
-            // Ethereum - Wrapped & Stablecoins
-            "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" | // WETH
-            "0xdAC17F958D2ee523a2206206994597C13D831ec7" | // USDT
-            "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" | // USDC
-            "0x6B175474E89094C44Da98b954EedeAC495271d0F" | // DAI
-
-            // Binance Smart Chain - Wrapped & Stablecoins
-            "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" | // WBNB
-            "0x55d398326f99059fF775485246999027B3197955" | // USDT
-            "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d" | // USDC
-            "0x1AF3F329e8BE154074D8769D1FFa4eE058B1DBc3" | // DAI
-            "0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56" | // BUSD (deprecated)
-
-            // Base - Wrapped ETH & Stablecoins
-            "0x4200000000000000000000000000000000000006" | // WETH
-            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" | // USDC
-            "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2"  // USDT
-        );
-
-        debug!(
-            "   Known address check: {} => {}",
-            token_result.token_address,
-            is_known_exchange_currency
-        );
-
-        let should_filter = is_phantom_pattern || is_known_exchange_currency;
-
-        if should_filter {
-            info!(
-                "✓ Filtering {} ({}) - phantom_pattern: {}, known_address: {}",
-                token_result.token_symbol,
-                token_result.token_address,
-                is_phantom_pattern,
-                is_known_exchange_currency
-            );
-        } else {
-            debug!(
-                "✗ NOT filtering {} ({}) - will be included in results",
-                token_result.token_symbol,
-                token_result.token_address
-            );
-        }
-
-        should_filter
+        Self::is_exchange_currency_address(&token_result.token_address)
     }
 
     /// Enable balance fetching by setting the balance fetcher
@@ -362,8 +450,22 @@ impl NewPnLEngine {
         // Enhanced tracking for receive vs buy debugging
         let mut total_receive_events = 0u32;
 
+        // Track how many exchange currencies we filtered out
+        let mut exchange_currency_tokens_filtered = 0u32;
+
         // Process each token separately (supports parallel processing)
         for (token_address, events) in events_by_token {
+            // Filter exchange currencies BEFORE P&L calculation (ISSUE 3 FIX)
+            if Self::is_exchange_currency_address(&token_address) {
+                exchange_currency_tokens_filtered += 1;
+                info!(
+                    "Skipping exchange currency token {} from P&L calculation ({} events filtered)",
+                    token_address,
+                    events.len()
+                );
+                continue; // Skip processing this token entirely
+            }
+
             debug!(
                 "Processing token {} with {} events",
                 token_address,
@@ -386,16 +488,8 @@ impl NewPnLEngine {
 
             match self.calculate_token_pnl(events, current_price) {
                 Ok(token_result) => {
-                    // Skip exchange currencies entirely - don't add to results or aggregates
-                    if Self::is_exchange_currency_token(&token_result) {
-                        debug!(
-                            "Skipping exchange currency {} from portfolio results (used for trading, not investment)",
-                            token_result.token_symbol
-                        );
-                        continue;
-                    }
-
-                    // Only non-exchange-currency tokens reach here
+                    // Exchange currencies already filtered before calculation (ISSUE 3 FIX)
+                    // All tokens reaching here are non-exchange-currency tokens
                     total_realized_pnl += token_result.total_realized_pnl_usd;
                     total_unrealized_pnl += token_result.total_unrealized_pnl_usd;
                     total_trades += token_result.total_trades;
@@ -409,6 +503,14 @@ impl NewPnLEngine {
                     continue;
                 }
             }
+        }
+
+        // Log filtering summary
+        if exchange_currency_tokens_filtered > 0 {
+            info!(
+                "Filtered {} exchange currency tokens before P&L calculation (performance optimization)",
+                exchange_currency_tokens_filtered
+            );
         }
 
         // Calculate portfolio-level statistics
@@ -473,8 +575,26 @@ impl NewPnLEngine {
             );
         }
 
-        let overall_win_rate = if total_trades > 0 {
-            Decimal::from(total_winning_trades * 100) / Decimal::from(total_trades)
+        // Enhanced win_rate calculation: include unrealized P&L as additional trade
+        let (total_trades_with_unrealized, winning_trades_with_unrealized) = {
+            let mut t = total_trades;
+            let mut w = total_winning_trades;
+
+            // Count portfolio-level unrealized P&L as 1 additional trade
+            if total_unrealized_pnl > Decimal::ZERO {
+                t += 1;
+                w += 1;
+            } else if total_unrealized_pnl < Decimal::ZERO {
+                t += 1;
+                // Losing trade, no change to winning_trades
+            }
+            // If exactly zero, ignore (don't count as trade)
+
+            (t, w)
+        };
+
+        let overall_win_rate = if total_trades_with_unrealized > 0 {
+            Decimal::from(winning_trades_with_unrealized * 100) / Decimal::from(total_trades_with_unrealized)
         } else {
             Decimal::ZERO
         };
@@ -530,6 +650,64 @@ impl NewPnLEngine {
         let unique_tokens_count = tokens_analyzed;
         let active_days_count = self.calculate_active_days_count(&token_results);
 
+        // Calculate copy-trading metrics
+        let copy_metrics = self.calculate_copy_trading_metrics(&token_results);
+
+        // Build minimal token summaries for database storage and frontend filtering
+        let token_summaries: Vec<TokenSummaryForDb> = token_results
+            .iter()
+            .filter_map(|token| {
+                // Exchange currencies already filtered before calculation - no need to check again
+
+                // Only include tokens with investment (same logic as copy-trading metrics)
+                if token.total_invested_usd > Decimal::ZERO {
+                    // Calculate ROI (same as in calculate_copy_trading_metrics)
+                    let remaining_position_value = token
+                        .remaining_position
+                        .as_ref()
+                        .map(|p| p.total_cost_basis_usd)
+                        .unwrap_or(Decimal::ZERO)
+                        + token.total_unrealized_pnl_usd;
+
+                    let total_value = token.total_returned_usd + remaining_position_value;
+                    let roi_pct = ((total_value / token.total_invested_usd) - Decimal::ONE)
+                        * Decimal::from(100);
+
+                    Some(TokenSummaryForDb {
+                        token_address: token.token_address.clone(),
+                        roi_percentage: roi_pct,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Calculate token-by-token win rate (for copy trading analysis)
+        let token_win_rate = {
+            let mut profitable_tokens = 0u32;
+            let mut unprofitable_tokens = 0u32;
+
+            for token in &token_results {
+                // Exchange currencies already filtered before calculation - no need to check again
+
+                // Count tokens by their total P&L
+                if token.total_pnl_usd > Decimal::ZERO {
+                    profitable_tokens += 1;
+                } else if token.total_pnl_usd < Decimal::ZERO {
+                    unprofitable_tokens += 1;
+                }
+                // If exactly zero, ignore (not counted in denominator)
+            }
+
+            let total_countable_tokens = profitable_tokens + unprofitable_tokens;
+            if total_countable_tokens > 0 {
+                Decimal::from(profitable_tokens * 100) / Decimal::from(total_countable_tokens)
+            } else {
+                Decimal::ZERO
+            }
+        };
+
         let result = PortfolioPnLResult {
             wallet_address: self.wallet_address.clone(),
             token_results,
@@ -540,6 +718,7 @@ impl NewPnLEngine {
             winning_trades: total_winning_trades,
             losing_trades: total_losing_trades,
             overall_win_rate_percentage: overall_win_rate,
+            token_win_rate_percentage: token_win_rate,
             avg_hold_time_minutes: avg_hold_time,
             tokens_analyzed,
             events_processed: total_events_processed,
@@ -558,6 +737,17 @@ impl NewPnLEngine {
             transaction_limit_requested: None,
             transactions_fetched: 0,
             was_transaction_limit_hit: false,
+            // Copy-trading metrics
+            expectancy_percentage: copy_metrics.expectancy,
+            median_loss_percentage: copy_metrics.median_loss,
+            skill_pnl_ratio: copy_metrics.skill_pnl_ratio,
+            median_roi_percentage: copy_metrics.median_roi,
+            avg_win_percentage: copy_metrics.avg_win,
+            avg_loss_percentage: copy_metrics.avg_loss,
+            median_profit_usd: copy_metrics.median_profit,
+            top_1_pnl_usd: copy_metrics.top_1_pnl,
+            // Minimal token summaries for database storage
+            token_summaries,
         };
 
         info!(
@@ -1664,6 +1854,120 @@ impl NewPnLEngine {
         }
 
         trading_dates.len() as u32
+    }
+
+    /// Calculate copy-trading specific metrics from token results
+    /// Exchange currency tokens (SOL, USDC, etc.) already filtered before calculation
+    fn calculate_copy_trading_metrics(&self, token_results: &[TokenPnLResult]) -> CopyTradingMetrics {
+        let mut all_roi_percentages = Vec::new();
+        let mut winning_roi_percentages = Vec::new();
+        let mut losing_roi_percentages = Vec::new();
+        let mut profit_amounts = Vec::new();
+        let mut token_pnls = Vec::new();
+
+        // Calculate per-token metrics
+        for token in token_results {
+            // Exchange currencies already filtered before calculation - no need to check again
+
+            let token_pnl = token.total_pnl_usd;
+            token_pnls.push(token_pnl);
+
+            // Calculate per-token ROI percentage
+            if token.total_invested_usd > Decimal::ZERO {
+                // Current value of remaining position = cost basis + unrealized P&L
+                let remaining_position_value = token
+                    .remaining_position
+                    .as_ref()
+                    .map(|p| p.total_cost_basis_usd)
+                    .unwrap_or(Decimal::ZERO)
+                    + token.total_unrealized_pnl_usd;
+
+                let total_value = token.total_returned_usd + remaining_position_value;
+                let roi_pct = ((total_value / token.total_invested_usd) - Decimal::ONE)
+                    * Decimal::from(100);
+
+                all_roi_percentages.push(roi_pct);
+
+                if roi_pct > Decimal::ZERO {
+                    winning_roi_percentages.push(roi_pct);
+                } else if roi_pct < Decimal::ZERO {
+                    losing_roi_percentages.push(roi_pct);
+                }
+            }
+
+            // Collect profitable trade amounts
+            if token_pnl > Decimal::ZERO {
+                profit_amounts.push(token_pnl);
+            }
+        }
+
+        // Sort for median calculations
+        all_roi_percentages.sort();
+        losing_roi_percentages.sort();
+        profit_amounts.sort();
+        token_pnls.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)); // Descending
+
+        // Calculate average win and loss percentages
+        let avg_win = if !winning_roi_percentages.is_empty() {
+            winning_roi_percentages.iter().sum::<Decimal>()
+                / Decimal::from(winning_roi_percentages.len())
+        } else {
+            Decimal::ZERO
+        };
+
+        let avg_loss = if !losing_roi_percentages.is_empty() {
+            losing_roi_percentages.iter().sum::<Decimal>()
+                / Decimal::from(losing_roi_percentages.len())
+        } else {
+            Decimal::ZERO
+        };
+
+        // Calculate win rate at token level
+        let total_tokens = all_roi_percentages.len();
+        let winning_tokens = winning_roi_percentages.len();
+        let win_rate_decimal = if total_tokens > 0 {
+            Decimal::from(winning_tokens) / Decimal::from(total_tokens)
+        } else {
+            Decimal::ZERO
+        };
+
+        // 1. Expectancy %: (Winrate × AvgWin%) + ((1-Winrate) × AvgLoss%)
+        let expectancy = (win_rate_decimal * avg_win)
+            + ((Decimal::ONE - win_rate_decimal) * avg_loss);
+
+        // 2. Median Loss %
+        let median_loss = calculate_median(&losing_roi_percentages);
+
+        // 3. Skill P&L Ratio: (TotalPnL - Top1PnL) / TotalPnL
+        let total_pnl: Decimal = token_pnls.iter().sum();
+        let top_1_pnl = token_pnls
+            .first()
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            .max(Decimal::ZERO);
+
+        let skill_pnl_ratio = if total_pnl > Decimal::ZERO && total_pnl > top_1_pnl {
+            (total_pnl - top_1_pnl) / total_pnl
+        } else {
+            Decimal::ZERO
+        };
+
+        // 4. Median ROI %
+        let median_roi = calculate_median(&all_roi_percentages);
+
+        // 5. Median Profit USD
+        let median_profit = calculate_median(&profit_amounts);
+
+        CopyTradingMetrics {
+            expectancy,
+            median_loss,
+            skill_pnl_ratio,
+            median_roi,
+            avg_win,
+            avg_loss,
+            median_profit,
+            top_1_pnl,
+        }
     }
 }
 

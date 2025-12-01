@@ -28,8 +28,11 @@ pub struct SystemConfig {
     /// Redis configuration
     pub redis: RedisConfig,
 
-    /// BirdEye API configuration (used for trending tokens and top traders discovery only)
+    /// BirdEye API configuration (used for historical prices and trader discovery)
     pub birdeye: BirdEyeConfig,
+
+    /// Jupiter Price API V3 configuration (used for current token prices)
+    pub jupiter: JupiterConfig,
 
     /// Zerion API configuration (used for wallet transactions and balance fetching)
     pub zerion: ZerionConfig,
@@ -102,6 +105,24 @@ pub struct BirdEyeConfig {
 
     /// Request timeout in seconds
     pub request_timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JupiterConfig {
+    /// Jupiter Price API V3 base URL (default: https://lite-api.jup.ag/price/v3)
+    pub price_api_url: String,
+
+    /// Rate limit delay between batches in milliseconds (default: 1000ms = 1 req/sec)
+    pub rate_limit_delay_ms: u64,
+
+    /// Maximum backoff delay for 429 retries in milliseconds (default: 30000ms = 30s)
+    pub max_retry_delay_ms: u64,
+
+    /// Number of retry attempts for non-429 errors (default: 3)
+    pub non_recoverable_retry_attempts: u32,
+
+    /// Delay between non-429 retry attempts in milliseconds (default: 2000ms)
+    pub non_recoverable_retry_delay_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +257,13 @@ impl Default for SystemConfig {
                 api_key: "".to_string(), // Must be set in .env or config file
                 api_base_url: "https://public-api.birdeye.so".to_string(),
                 request_timeout_seconds: 30,
+            },
+            jupiter: JupiterConfig {
+                price_api_url: "https://lite-api.jup.ag/price/v3".to_string(),
+                rate_limit_delay_ms: 1000,
+                max_retry_delay_ms: 30000,
+                non_recoverable_retry_attempts: 3,
+                non_recoverable_retry_delay_ms: 2000,
             },
             dexscreener: DexScreenerConfig {
                 api_base_url: "https://api.dexscreener.com".to_string(),

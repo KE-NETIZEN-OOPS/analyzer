@@ -62,8 +62,16 @@ pub struct StoredPortfolioPnLResult {
     pub incomplete_trades_count: u32,  // Count of trades with only OUT transfers (no IN side)
 }
 
-/// Lightweight summary of portfolio P&L result (without full portfolio_json)
-/// Used for efficient listing and filtering without loading full result data
+/// Minimal token summary for frontend dynamic filtering
+/// Contains only the essential fields needed for ROI-based filtering
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenResultSummary {
+    pub token_address: String,
+    pub roi_percentage: f64,
+}
+
+/// Lightweight summary of portfolio P&L result (now includes token_results for filtering)
+/// Used for efficient listing and filtering
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredPortfolioPnLResultSummary {
     pub wallet_address: String,
@@ -87,6 +95,28 @@ pub struct StoredPortfolioPnLResultSummary {
     pub transaction_limit_requested: Option<i32>,
     pub transactions_fetched: i32,
     pub was_transaction_limit_hit: bool,
+    // Copy-trading metrics
+    #[serde(default)]
+    pub expectancy_percentage: f64,
+    #[serde(default)]
+    pub median_loss_percentage: f64,
+    #[serde(default)]
+    pub skill_pnl_ratio: f64,
+    #[serde(default)]
+    pub median_roi_percentage: f64,
+    #[serde(default)]
+    pub avg_win_percentage: f64,
+    #[serde(default)]
+    pub avg_loss_percentage: f64,
+    #[serde(default)]
+    pub median_profit_usd: f64,
+    #[serde(default)]
+    pub top_1_pnl_usd: f64,
+    #[serde(default)]
+    pub token_win_rate_percentage: f64,
+    // Minimal token summaries for dynamic filtering
+    #[serde(default)]
+    pub token_results: Vec<TokenResultSummary>,
 }
 
 /// Aggregated P&L summary statistics

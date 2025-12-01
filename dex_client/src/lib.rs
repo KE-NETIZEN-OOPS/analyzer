@@ -4,6 +4,7 @@
 pub mod birdeye_client;
 pub mod dexscreener_client;
 pub mod history_trait_impl;
+pub mod jupiter_price_client;
 pub mod price_enricher;
 
 // Re-export configs from config_manager
@@ -35,6 +36,8 @@ pub use dexscreener_client::{
 pub use price_enricher::{
     EnrichedBalanceChange, EnrichedTransaction, PriceEnricher, PriceStrategy,
 };
+
+pub use jupiter_price_client::{JupiterPriceClient, JupiterPriceData, JupiterPriceError};
 
 use std::time::Duration;
 use thiserror::Error;
