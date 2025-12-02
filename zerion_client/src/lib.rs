@@ -3127,9 +3127,7 @@ impl ZerionClient {
     ) -> Vec<SkippedTransactionInfo> {
         let mut skipped_info = Vec::new();
 
-        // PHASE 1 & 2 OPTIMIZATION: Track filtering optimizations
-        let mut in_side_currencies_filtered = 0usize;
-        let mut out_side_currencies_enriched = 0usize;
+        // PHASE 2 OPTIMIZATION: Track RECEIVE event filtering
         let mut receives_filtered = 0usize;
 
         for tx in transactions {
@@ -3260,33 +3258,6 @@ impl ZerionClient {
                         None => continue, // Skip if no implementation for this chain
                     };
 
-                    // PHASE 1 OPTIMIZATION: Skip IN-side exchange currencies from enrichment (SAFE)
-                    // OUT-side exchange currencies MUST be enriched for swap_input_usd_value calculation
-                    // IN-side exchange currencies can be safely skipped (don't affect cost basis)
-                    //
-                    // Why this is safe:
-                    // - OUT-side (sold tokens) → always enriched → swap_input_usd_value accurate
-                    // - IN-side (received tokens) → can skip → doesn't affect total_invested
-                    // - Multi-hop swaps need OUT-side values summed for cost basis
-                    if transfer.direction == "in" && pnl_core::is_exchange_currency_address(&mint_address) {
-                        in_side_currencies_filtered += 1;
-                        debug!(
-                            "⏭️  Skipping IN-side exchange currency {} from enrichment queue (saves BirdEye API call, safe: doesn't affect swap_input)",
-                            fungible_info.symbol
-                        );
-                        continue; // Don't add to skipped_info
-                    }
-
-                    // Track OUT-side exchange currencies that ARE being enriched (necessary for accuracy)
-                    if transfer.direction == "out" && pnl_core::is_exchange_currency_address(&mint_address) {
-                        out_side_currencies_enriched += 1;
-                        debug!(
-                            "✅ Enriching OUT-side exchange currency {} (REQUIRED for swap_input_usd_value calculation)",
-                            fungible_info.symbol
-                        );
-                        // Continue to add to skipped_info for enrichment
-                    }
-
                     // === MULTI-HOP CONTEXT POPULATION ===
                     // Check if this transaction is in the multi-hop contexts
                     let multi_hop_context = multi_hop_contexts.get(&tx.attributes.hash);
@@ -3360,15 +3331,6 @@ impl ZerionClient {
 
         if !skipped_info.is_empty() {
             info!("📊 Found {} transactions needing price enrichment", skipped_info.len());
-        }
-
-        // Log exchange currency optimization summary
-        if in_side_currencies_filtered > 0 || out_side_currencies_enriched > 0 {
-            info!(
-                "📊 Exchange currency optimization: {} IN-side filtered (saved BirdEye calls), {} OUT-side enriched (protected swap_input accuracy)",
-                in_side_currencies_filtered,
-                out_side_currencies_enriched
-            );
         }
 
         // Log RECEIVE optimization summary
