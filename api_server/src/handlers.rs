@@ -496,7 +496,33 @@ pub async fn get_discovered_wallets(
     // Use lightweight summary method - NO portfolio_json deserialization (600x memory reduction!)
     // This works for both filtered and unfiltered queries since all filtering columns are indexed
     let (summary_results, total_count) = persistence_client
-        .get_all_pnl_results_summary(offset, limit, query.chain.as_deref())
+        .get_all_pnl_results_summary(
+            offset,
+            limit,
+            query.chain.as_deref(),
+            None, // min_pnl
+            None, // max_pnl
+            None, // min_win_rate
+            None, // max_win_rate
+            None, // min_hold_time
+            None, // min_unique_tokens
+            None, // min_active_days
+            None, // search
+            None, // max_hold_time
+            None, // start_date
+            None, // end_date
+            None, // max_incomplete_trades
+            None, // min_expectancy
+            None, // max_expectancy
+            None, // min_skill_ratio
+            None, // max_median_loss
+            None, // min_median_roi
+            None, // max_median_roi
+            None, // min_avg_win
+            None, // min_median_profit
+            None, // min_token_win_rate
+            None, // max_token_win_rate
+        )
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to retrieve P&L results: {}", e)))?;
 
@@ -939,10 +965,17 @@ pub async fn get_all_results(
             query.max_expectancy,
             query.min_skill_ratio,
             query.max_median_loss,
+            // Phase 2 additions - 6 more filters
+            query.min_median_roi,
+            query.max_median_roi,
+            query.min_avg_win,
+            query.min_median_profit,
+            query.min_token_win_rate,
+            query.max_token_win_rate,
         )
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to fetch results: {}", e)))?;
-    info!("⏱️  [PERF] DB query completed: {} records in {}ms (16 server-side filters)", summary_results.len(), query_start.elapsed().as_millis());
+    info!("⏱️  [PERF] DB query completed: {} records in {}ms (22 server-side filters: 16 Phase 1 + 6 Phase 2)", summary_results.len(), query_start.elapsed().as_millis());
 
     // Get summary statistics
     let (total_results, _total_batch_jobs) = persistence_client

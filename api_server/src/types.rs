@@ -406,6 +406,14 @@ pub struct AllResultsQuery {
     pub max_expectancy: Option<f64>,
     pub min_skill_ratio: Option<f64>,
     pub max_median_loss: Option<f64>,  // Less negative = better (e.g., -30 better than -50)
+
+    // Phase 2 additions - Additional copy-trading metrics (6 filters)
+    pub min_median_roi: Option<f64>,
+    pub max_median_roi: Option<f64>,
+    pub min_avg_win: Option<f64>,
+    pub min_median_profit: Option<f64>,
+    pub min_token_win_rate: Option<f64>,
+    pub max_token_win_rate: Option<f64>,
 }
 
 /// Response for all P&L results

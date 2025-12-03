@@ -425,6 +425,13 @@ impl PostgresClient {
         max_expectancy: Option<f64>,
         min_skill_ratio: Option<f64>,
         max_median_loss: Option<f64>,
+        // Phase 2 additions - Additional copy-trading metrics (6 filters)
+        min_median_roi: Option<f64>,
+        max_median_roi: Option<f64>,
+        min_avg_win: Option<f64>,
+        min_median_profit: Option<f64>,
+        min_token_win_rate: Option<f64>,
+        max_token_win_rate: Option<f64>,
     ) -> Result<(Vec<crate::StoredPortfolioPnLResultSummary>, usize)> {
         // Build dynamic WHERE clause based on provided filters
         let mut where_clauses = Vec::new();
@@ -543,6 +550,45 @@ impl PostgresClient {
         // Median loss filter (less negative is better: -30 > -50)
         if let Some(max) = max_median_loss {
             where_clauses.push(format!("median_loss_percentage >= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+
+        // ===== PHASE 2 FILTERS (6 additional copy-trading metrics) =====
+        // Median ROI filters
+        if let Some(min) = min_median_roi {
+            where_clauses.push(format!("median_roi_percentage >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        if let Some(max) = max_median_roi {
+            where_clauses.push(format!("median_roi_percentage <= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+
+        // Average win percentage filter
+        if let Some(min) = min_avg_win {
+            where_clauses.push(format!("avg_win_percentage >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+
+        // Median profit USD filter
+        if let Some(min) = min_median_profit {
+            where_clauses.push(format!("median_profit_usd >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+
+        // Token win rate filters
+        if let Some(min) = min_token_win_rate {
+            where_clauses.push(format!("token_win_rate_percentage >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        if let Some(max) = max_token_win_rate {
+            where_clauses.push(format!("token_win_rate_percentage <= ${}", param_index));
             bind_values.push(max.to_string());
             param_index += 1;
         }
