@@ -401,18 +401,102 @@ impl PostgresClient {
 
     /// Get all P&L portfolio results as lightweight summaries (NO portfolio_json deserialization)
     /// This is a memory-optimized version for listing/filtering operations
+    /// NEW: Supports server-side filtering to reduce data transfer and client-side processing
     pub async fn get_all_pnl_results_summary(
         &self,
         offset: usize,
         limit: usize,
         chain_filter: Option<&str>,
+        // NEW: Server-side filter parameters
+        min_pnl: Option<f64>,
+        max_pnl: Option<f64>,
+        min_win_rate: Option<f64>,
+        max_win_rate: Option<f64>,
+        min_hold_time: Option<f64>,
+        min_unique_tokens: Option<i32>,
+        min_active_days: Option<i32>,
+        search: Option<&str>,
     ) -> Result<(Vec<crate::StoredPortfolioPnLResultSummary>, usize)> {
-        // Get total count with optional chain filtering
-        let count_query = if let Some(chain) = chain_filter {
-            sqlx::query("SELECT COUNT(*) as count FROM pnl_results WHERE chain = $1").bind(chain)
+        // Build dynamic WHERE clause based on provided filters
+        let mut where_clauses = Vec::new();
+        let mut bind_values: Vec<String> = Vec::new();
+        let mut param_index = 1;
+
+        // Always exclude archived results
+        where_clauses.push("is_archived = FALSE".to_string());
+
+        // Chain filter
+        if let Some(chain) = chain_filter {
+            where_clauses.push(format!("chain = ${}", param_index));
+            bind_values.push(chain.to_string());
+            param_index += 1;
+        }
+
+        // P&L filters
+        if let Some(min) = min_pnl {
+            where_clauses.push(format!("total_pnl_usd >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        if let Some(max) = max_pnl {
+            where_clauses.push(format!("total_pnl_usd <= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+
+        // Win rate filters
+        if let Some(min) = min_win_rate {
+            where_clauses.push(format!("win_rate >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        if let Some(max) = max_win_rate {
+            where_clauses.push(format!("win_rate <= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+
+        // Hold time filter
+        if let Some(min) = min_hold_time {
+            where_clauses.push(format!("avg_hold_time_minutes >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+
+        // Portfolio composition filters
+        if let Some(min) = min_unique_tokens {
+            where_clauses.push(format!("unique_tokens_count >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        if let Some(min) = min_active_days {
+            where_clauses.push(format!("active_days_count >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+
+        // Search filter (wallet_address contains)
+        if let Some(search_term) = search {
+            if !search_term.is_empty() {
+                where_clauses.push(format!("wallet_address ILIKE ${}", param_index));
+                bind_values.push(format!("%{}%", search_term));
+                param_index += 1;
+            }
+        }
+
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
         } else {
-            sqlx::query("SELECT COUNT(*) as count FROM pnl_results")
+            format!("WHERE {}", where_clauses.join(" AND "))
         };
+
+        // Get total count with filters
+        let count_sql = format!("SELECT COUNT(*) as count FROM pnl_results {}", where_sql);
+        let mut count_query = sqlx::query(&count_sql);
+        for value in &bind_values {
+            count_query = count_query.bind(value);
+        }
+
         let count_row = count_query.fetch_one(&self.pool).await.map_err(|e| {
             PersistenceError::Connection(redis::RedisError::from(std::io::Error::new(
                 std::io::ErrorKind::Other,
@@ -426,74 +510,51 @@ impl PostgresClient {
             return Ok((Vec::new(), 0));
         }
 
-        // Get paginated results (no portfolio_json - too expensive for list queries)
+        // Get paginated results with dynamic filtering (no portfolio_json - too expensive for list queries)
         // Cast NUMERIC columns to FLOAT8 to avoid type mismatch with Rust f64
-        let rows = if let Some(chain) = chain_filter {
-            sqlx::query(
-                r#"
-                SELECT wallet_address, chain,
-                       total_pnl_usd::float8 as total_pnl_usd,
-                       realized_pnl_usd::float8 as realized_pnl_usd,
-                       unrealized_pnl_usd::float8 as unrealized_pnl_usd,
-                       roi_percentage::float8 as roi_percentage,
-                       total_trades,
-                       win_rate::float8 as win_rate,
-                       avg_hold_time_minutes::float8 as avg_hold_time_minutes,
-                       unique_tokens_count, active_days_count, analyzed_at, is_favorited, is_archived,
-                       incomplete_trades_count,
-                       timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
-                       expectancy_percentage::float8 as expectancy_percentage,
-                       median_loss_percentage::float8 as median_loss_percentage,
-                       skill_pnl_ratio::float8 as skill_pnl_ratio,
-                       token_summary_array,
-                       median_roi_percentage::float8 as median_roi_percentage,
-                       avg_win_percentage::float8 as avg_win_percentage,
-                       avg_loss_percentage::float8 as avg_loss_percentage,
-                       median_profit_usd::float8 as median_profit_usd,
-                       top_1_pnl_usd::float8 as top_1_pnl_usd,
-                       token_win_rate_percentage::float8 as token_win_rate_percentage
-                FROM pnl_results
-                WHERE chain = $1
-                ORDER BY analyzed_at DESC
-                LIMIT $2 OFFSET $3
-                "#
-            )
-            .bind(chain)
-            .bind(limit as i64)
-            .bind(offset as i64)
-        } else {
-            sqlx::query(
-                r#"
-                SELECT wallet_address, chain,
-                       total_pnl_usd::float8 as total_pnl_usd,
-                       realized_pnl_usd::float8 as realized_pnl_usd,
-                       unrealized_pnl_usd::float8 as unrealized_pnl_usd,
-                       roi_percentage::float8 as roi_percentage,
-                       total_trades,
-                       win_rate::float8 as win_rate,
-                       avg_hold_time_minutes::float8 as avg_hold_time_minutes,
-                       unique_tokens_count, active_days_count, analyzed_at, is_favorited, is_archived,
-                       incomplete_trades_count,
-                       timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
-                       expectancy_percentage::float8 as expectancy_percentage,
-                       median_loss_percentage::float8 as median_loss_percentage,
-                       skill_pnl_ratio::float8 as skill_pnl_ratio,
-                       token_summary_array,
-                       median_roi_percentage::float8 as median_roi_percentage,
-                       avg_win_percentage::float8 as avg_win_percentage,
-                       avg_loss_percentage::float8 as avg_loss_percentage,
-                       median_profit_usd::float8 as median_profit_usd,
-                       top_1_pnl_usd::float8 as top_1_pnl_usd,
-                       token_win_rate_percentage::float8 as token_win_rate_percentage
-                FROM pnl_results
-                ORDER BY analyzed_at DESC
-                LIMIT $1 OFFSET $2
-                "#
-            )
-            .bind(limit as i64)
-            .bind(offset as i64)
-        };
-        let rows = rows.fetch_all(&self.pool).await.map_err(|e| {
+        let select_sql = format!(
+            r#"
+            SELECT wallet_address, chain,
+                   total_pnl_usd::float8 as total_pnl_usd,
+                   realized_pnl_usd::float8 as realized_pnl_usd,
+                   unrealized_pnl_usd::float8 as unrealized_pnl_usd,
+                   roi_percentage::float8 as roi_percentage,
+                   total_trades,
+                   win_rate::float8 as win_rate,
+                   avg_hold_time_minutes::float8 as avg_hold_time_minutes,
+                   unique_tokens_count, active_days_count, analyzed_at, is_favorited, is_archived,
+                   incomplete_trades_count,
+                   timeframe_requested, transaction_limit_requested, transactions_fetched, was_transaction_limit_hit,
+                   expectancy_percentage::float8 as expectancy_percentage,
+                   median_loss_percentage::float8 as median_loss_percentage,
+                   skill_pnl_ratio::float8 as skill_pnl_ratio,
+                   token_summary_array,
+                   median_roi_percentage::float8 as median_roi_percentage,
+                   avg_win_percentage::float8 as avg_win_percentage,
+                   avg_loss_percentage::float8 as avg_loss_percentage,
+                   median_profit_usd::float8 as median_profit_usd,
+                   top_1_pnl_usd::float8 as top_1_pnl_usd,
+                   token_win_rate_percentage::float8 as token_win_rate_percentage
+            FROM pnl_results
+            {}
+            ORDER BY analyzed_at DESC
+            LIMIT ${} OFFSET ${}
+            "#,
+            where_sql,
+            param_index,
+            param_index + 1
+        );
+
+        let mut rows_query = sqlx::query(&select_sql);
+        // Bind all filter values
+        for value in &bind_values {
+            rows_query = rows_query.bind(value);
+        }
+        // Bind LIMIT and OFFSET
+        rows_query = rows_query.bind(limit as i64);
+        rows_query = rows_query.bind(offset as i64);
+
+        let rows = rows_query.fetch_all(&self.pool).await.map_err(|e| {
             PersistenceError::Connection(redis::RedisError::from(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 format!("PostgreSQL error: {}", e),

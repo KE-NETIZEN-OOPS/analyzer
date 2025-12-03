@@ -371,9 +371,31 @@ pub struct DiscoveryCycleResponse {
 /// Query parameters for getting all P&L results
 #[derive(Debug, Deserialize)]
 pub struct AllResultsQuery {
+    // Pagination
     pub offset: Option<usize>,
     pub limit: Option<usize>,
+
+    // Existing filters
     pub chain: Option<String>,
+
+    // NEW: Server-side filtering parameters (Phase 1 - Top 8 filters)
+    // P&L filters
+    pub min_pnl: Option<f64>,
+    pub max_pnl: Option<f64>,
+
+    // Performance filters
+    pub min_win_rate: Option<f64>,
+    pub max_win_rate: Option<f64>,
+
+    // Hold time filter
+    pub min_hold_time: Option<f64>,
+
+    // Portfolio composition filters
+    pub min_unique_tokens: Option<i32>,
+    pub min_active_days: Option<i32>,
+
+    // Search filter
+    pub search: Option<String>,  // wallet_address search
 }
 
 /// Response for all P&L results

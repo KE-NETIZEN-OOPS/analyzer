@@ -915,12 +915,25 @@ pub async fn get_all_results(
     }
 
     let query_start = std::time::Instant::now();
-    // Use lightweight summary method - NO portfolio_json deserialization (600x memory reduction!)
+    // Use lightweight summary method with server-side filtering - NO portfolio_json deserialization (600x memory reduction!)
     let (summary_results, total_count) = persistence_client
-        .get_all_pnl_results_summary(offset, limit, query.chain.as_deref())
+        .get_all_pnl_results_summary(
+            offset,
+            limit,
+            query.chain.as_deref(),
+            // NEW: Server-side filter parameters
+            query.min_pnl,
+            query.max_pnl,
+            query.min_win_rate,
+            query.max_win_rate,
+            query.min_hold_time,
+            query.min_unique_tokens,
+            query.min_active_days,
+            query.search.as_deref(),
+        )
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to fetch results: {}", e)))?;
-    info!("⏱️  [PERF] DB query completed: {} records in {}ms", summary_results.len(), query_start.elapsed().as_millis());
+    info!("⏱️  [PERF] DB query completed: {} records in {}ms (server-side filtered)", summary_results.len(), query_start.elapsed().as_millis());
 
     // Get summary statistics
     let (total_results, _total_batch_jobs) = persistence_client
