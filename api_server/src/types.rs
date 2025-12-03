@@ -378,7 +378,7 @@ pub struct AllResultsQuery {
     // Existing filters
     pub chain: Option<String>,
 
-    // NEW: Server-side filtering parameters (Phase 1 - Top 8 filters)
+    // Server-side filtering parameters (Phase 1 - 8 filters)
     // P&L filters
     pub min_pnl: Option<f64>,
     pub max_pnl: Option<f64>,
@@ -387,8 +387,9 @@ pub struct AllResultsQuery {
     pub min_win_rate: Option<f64>,
     pub max_win_rate: Option<f64>,
 
-    // Hold time filter
+    // Hold time filters
     pub min_hold_time: Option<f64>,
+    pub max_hold_time: Option<f64>,  // Phase 1 addition
 
     // Portfolio composition filters
     pub min_unique_tokens: Option<i32>,
@@ -396,6 +397,15 @@ pub struct AllResultsQuery {
 
     // Search filter
     pub search: Option<String>,  // wallet_address search
+
+    // Phase 1 additions - Date range, quality, and copy-trading metrics
+    pub start_date: Option<String>,  // ISO 8601 format
+    pub end_date: Option<String>,    // ISO 8601 format
+    pub max_incomplete_trades: Option<i32>,
+    pub min_expectancy: Option<f64>,
+    pub max_expectancy: Option<f64>,
+    pub min_skill_ratio: Option<f64>,
+    pub max_median_loss: Option<f64>,  // Less negative = better (e.g., -30 better than -50)
 }
 
 /// Response for all P&L results

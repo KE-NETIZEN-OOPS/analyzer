@@ -921,7 +921,7 @@ pub async fn get_all_results(
             offset,
             limit,
             query.chain.as_deref(),
-            // NEW: Server-side filter parameters
+            // Server-side filter parameters (16 total: 8 original + 8 Phase 1)
             query.min_pnl,
             query.max_pnl,
             query.min_win_rate,
@@ -930,10 +930,19 @@ pub async fn get_all_results(
             query.min_unique_tokens,
             query.min_active_days,
             query.search.as_deref(),
+            // Phase 1 additions - 8 more filters
+            query.max_hold_time,
+            query.start_date.as_deref(),
+            query.end_date.as_deref(),
+            query.max_incomplete_trades,
+            query.min_expectancy,
+            query.max_expectancy,
+            query.min_skill_ratio,
+            query.max_median_loss,
         )
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to fetch results: {}", e)))?;
-    info!("⏱️  [PERF] DB query completed: {} records in {}ms (server-side filtered)", summary_results.len(), query_start.elapsed().as_millis());
+    info!("⏱️  [PERF] DB query completed: {} records in {}ms (16 server-side filters)", summary_results.len(), query_start.elapsed().as_millis());
 
     // Get summary statistics
     let (total_results, _total_batch_jobs) = persistence_client

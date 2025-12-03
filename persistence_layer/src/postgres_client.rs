@@ -407,7 +407,7 @@ impl PostgresClient {
         offset: usize,
         limit: usize,
         chain_filter: Option<&str>,
-        // NEW: Server-side filter parameters
+        // Server-side filter parameters (Phase 1 - 8 filters)
         min_pnl: Option<f64>,
         max_pnl: Option<f64>,
         min_win_rate: Option<f64>,
@@ -416,6 +416,15 @@ impl PostgresClient {
         min_unique_tokens: Option<i32>,
         min_active_days: Option<i32>,
         search: Option<&str>,
+        // Phase 1 additions - 8 more filters
+        max_hold_time: Option<f64>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+        max_incomplete_trades: Option<i32>,
+        min_expectancy: Option<f64>,
+        max_expectancy: Option<f64>,
+        min_skill_ratio: Option<f64>,
+        max_median_loss: Option<f64>,
     ) -> Result<(Vec<crate::StoredPortfolioPnLResultSummary>, usize)> {
         // Build dynamic WHERE clause based on provided filters
         let mut where_clauses = Vec::new();
@@ -482,6 +491,60 @@ impl PostgresClient {
                 bind_values.push(format!("%{}%", search_term));
                 param_index += 1;
             }
+        }
+
+        // Phase 1 additions - 8 more filters
+        // Max hold time filter
+        if let Some(max) = max_hold_time {
+            where_clauses.push(format!("avg_hold_time_minutes <= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+
+        // Date range filters
+        if let Some(start) = start_date {
+            if !start.is_empty() {
+                where_clauses.push(format!("analyzed_at >= ${}", param_index));
+                bind_values.push(start.to_string());
+                param_index += 1;
+            }
+        }
+        if let Some(end) = end_date {
+            if !end.is_empty() {
+                where_clauses.push(format!("analyzed_at <= ${}", param_index));
+                bind_values.push(end.to_string());
+                param_index += 1;
+            }
+        }
+
+        // Quality filter
+        if let Some(max) = max_incomplete_trades {
+            where_clauses.push(format!("incomplete_trades_count <= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+
+        // Copy-trading metrics filters
+        if let Some(min) = min_expectancy {
+            where_clauses.push(format!("expectancy_percentage >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        if let Some(max) = max_expectancy {
+            where_clauses.push(format!("expectancy_percentage <= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
+        }
+        if let Some(min) = min_skill_ratio {
+            where_clauses.push(format!("skill_pnl_ratio >= ${}", param_index));
+            bind_values.push(min.to_string());
+            param_index += 1;
+        }
+        // Median loss filter (less negative is better: -30 > -50)
+        if let Some(max) = max_median_loss {
+            where_clauses.push(format!("median_loss_percentage >= ${}", param_index));
+            bind_values.push(max.to_string());
+            param_index += 1;
         }
 
         let where_sql = if where_clauses.is_empty() {
