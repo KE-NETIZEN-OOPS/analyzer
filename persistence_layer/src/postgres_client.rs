@@ -450,24 +450,24 @@ impl PostgresClient {
 
         // P&L filters
         if let Some(min) = min_pnl {
-            where_clauses.push(format!("total_pnl_usd >= ${}", param_index));
+            where_clauses.push(format!("total_pnl_usd >= CAST(${} AS DOUBLE PRECISION)", param_index));
             bind_values.push(min.to_string());
             param_index += 1;
         }
         if let Some(max) = max_pnl {
-            where_clauses.push(format!("total_pnl_usd <= ${}", param_index));
+            where_clauses.push(format!("total_pnl_usd <= CAST(${} AS DOUBLE PRECISION)", param_index));
             bind_values.push(max.to_string());
             param_index += 1;
         }
 
         // Win rate filters
         if let Some(min) = min_win_rate {
-            where_clauses.push(format!("win_rate >= ${}", param_index));
+            where_clauses.push(format!("win_rate >= CAST(${} AS DOUBLE PRECISION)", param_index));
             bind_values.push(min.to_string());
             param_index += 1;
         }
         if let Some(max) = max_win_rate {
-            where_clauses.push(format!("win_rate <= ${}", param_index));
+            where_clauses.push(format!("win_rate <= CAST(${} AS DOUBLE PRECISION)", param_index));
             bind_values.push(max.to_string());
             param_index += 1;
         }
@@ -557,38 +557,38 @@ impl PostgresClient {
         // ===== PHASE 2 FILTERS (6 additional copy-trading metrics) =====
         // Median ROI filters
         if let Some(min) = min_median_roi {
-            where_clauses.push(format!("median_roi_percentage >= ${}", param_index));
+            where_clauses.push(format!("median_roi_percentage >= CAST(${} AS NUMERIC)", param_index));
             bind_values.push(min.to_string());
             param_index += 1;
         }
         if let Some(max) = max_median_roi {
-            where_clauses.push(format!("median_roi_percentage <= ${}", param_index));
+            where_clauses.push(format!("median_roi_percentage <= CAST(${} AS NUMERIC)", param_index));
             bind_values.push(max.to_string());
             param_index += 1;
         }
 
         // Average win percentage filter
         if let Some(min) = min_avg_win {
-            where_clauses.push(format!("avg_win_percentage >= ${}", param_index));
+            where_clauses.push(format!("avg_win_percentage >= CAST(${} AS NUMERIC)", param_index));
             bind_values.push(min.to_string());
             param_index += 1;
         }
 
         // Median profit USD filter
         if let Some(min) = min_median_profit {
-            where_clauses.push(format!("median_profit_usd >= ${}", param_index));
+            where_clauses.push(format!("median_profit_usd >= CAST(${} AS NUMERIC)", param_index));
             bind_values.push(min.to_string());
             param_index += 1;
         }
 
         // Token win rate filters
         if let Some(min) = min_token_win_rate {
-            where_clauses.push(format!("token_win_rate_percentage >= ${}", param_index));
+            where_clauses.push(format!("token_win_rate_percentage >= CAST(${} AS NUMERIC)", param_index));
             bind_values.push(min.to_string());
             param_index += 1;
         }
         if let Some(max) = max_token_win_rate {
-            where_clauses.push(format!("token_win_rate_percentage <= ${}", param_index));
+            where_clauses.push(format!("token_win_rate_percentage <= CAST(${} AS NUMERIC)", param_index));
             bind_values.push(max.to_string());
             param_index += 1;
         }
