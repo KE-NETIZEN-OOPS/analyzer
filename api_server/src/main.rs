@@ -11,6 +11,7 @@ use pnl_core::PnLError;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tower::ServiceBuilder;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
@@ -235,9 +236,10 @@ async fn create_router(state: AppState) -> Router {
         )
         // API v2 - Enhanced P&L analysis for copy trading
         .nest("/api/v2", v2::create_v2_routes())
-        // Add CORS middleware
+        // Add CORS and Compression middleware
         .layer(
             ServiceBuilder::new()
+                .layer(CompressionLayer::new())
                 .layer(CorsLayer::permissive())
                 .into_inner(),
         )

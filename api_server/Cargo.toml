@@ -16,7 +16,7 @@ zerion_client = { path = "../zerion_client" }
 axum = { version = "0.7", features = ["json", "query"] }
 tokio = { version = "1.0", features = ["full"] }
 tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "fs"] }
+tower-http = { version = "0.5", features = ["cors", "fs", "compression-gzip"] }
 
 # Serialization and JSON
 serde = { version = "1.0", features = ["derive"] }
