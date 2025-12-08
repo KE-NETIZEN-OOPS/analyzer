@@ -278,6 +278,8 @@ pub enum PersistenceError {
     LockFailed,
     #[error("Lock not found")]
     LockNotFound,
+    #[error("Invalid cursor: {0}")]
+    InvalidCursor(String),
 }
 
 pub type Result<T> = std::result::Result<T, PersistenceError>;
@@ -528,6 +530,70 @@ impl PersistenceClient {
         self.postgres_client
             .get_all_pnl_results_summary(
                 offset,
+                limit,
+                chain_filter,
+                min_pnl,
+                max_pnl,
+                min_win_rate,
+                max_win_rate,
+                min_hold_time,
+                min_unique_tokens,
+                min_active_days,
+                search,
+                max_hold_time,
+                start_date,
+                end_date,
+                max_incomplete_trades,
+                min_expectancy,
+                max_expectancy,
+                min_skill_ratio,
+                max_median_loss,
+                min_median_roi,
+                max_median_roi,
+                min_avg_win,
+                min_median_profit,
+                min_token_win_rate,
+                max_token_win_rate,
+            )
+            .await
+            .map_err(|e| PersistenceError::PoolCreation(e.to_string()))
+    }
+
+    /// Get all P&L results summary with CURSOR-based pagination
+    /// Returns (results, next_cursor, total_count)
+    pub async fn get_all_pnl_results_summary_cursor(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        chain_filter: Option<&str>,
+        min_pnl: Option<f64>,
+        max_pnl: Option<f64>,
+        min_win_rate: Option<f64>,
+        max_win_rate: Option<f64>,
+        min_hold_time: Option<f64>,
+        min_unique_tokens: Option<i32>,
+        min_active_days: Option<i32>,
+        search: Option<&str>,
+        // Phase 1 additions - 8 more filters
+        max_hold_time: Option<f64>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+        max_incomplete_trades: Option<i32>,
+        min_expectancy: Option<f64>,
+        max_expectancy: Option<f64>,
+        min_skill_ratio: Option<f64>,
+        max_median_loss: Option<f64>,
+        // Phase 2 additions - 6 more filters
+        min_median_roi: Option<f64>,
+        max_median_roi: Option<f64>,
+        min_avg_win: Option<f64>,
+        min_median_profit: Option<f64>,
+        min_token_win_rate: Option<f64>,
+        max_token_win_rate: Option<f64>,
+    ) -> Result<(Vec<StoredPortfolioPnLResultSummary>, Option<String>, usize)> {
+        self.postgres_client
+            .get_all_pnl_results_summary_cursor(
+                cursor,
                 limit,
                 chain_filter,
                 min_pnl,

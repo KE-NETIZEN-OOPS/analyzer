@@ -365,6 +365,7 @@ pub async fn get_batch_job_history(
         limit: limit as u32,
         offset: offset as u32,
         has_more: offset + limit < total_count,
+        next_cursor: None,  // Batch jobs don't use cursor pagination yet
     };
 
     // Calculate summary statistics before moving job_summaries
@@ -578,6 +579,7 @@ pub async fn get_discovered_wallets(
             limit: limit as u32,
             offset: offset as u32,
             has_more: (offset + limit) < total_count,
+            next_cursor: None,  // Discovered wallets don't use cursor pagination yet
         },
         summary: DiscoveredWalletsSummary {
             total_discovered: total_count as u64,
@@ -924,10 +926,7 @@ pub async fn get_all_results(
     Query(query): Query<AllResultsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let start_time = std::time::Instant::now();
-    let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).min(25000); // Max 25k per request (summary queries are lightweight ~1MB per 25k records)
-
-    info!("⏱️  [PERF] get_all_results START - offset: {}, limit: {}", offset, limit);
 
     // Get results from persistence layer (PostgreSQL)
     let persistence_client = &state.persistence_client;
@@ -941,40 +940,90 @@ pub async fn get_all_results(
     }
 
     let query_start = std::time::Instant::now();
-    // Use lightweight summary method with server-side filtering - NO portfolio_json deserialization (600x memory reduction!)
-    let (summary_results, total_count) = persistence_client
-        .get_all_pnl_results_summary(
-            offset,
-            limit,
-            query.chain.as_deref(),
-            // Server-side filter parameters (16 total: 8 original + 8 Phase 1)
-            query.min_pnl,
-            query.max_pnl,
-            query.min_win_rate,
-            query.max_win_rate,
-            query.min_hold_time,
-            query.min_unique_tokens,
-            query.min_active_days,
-            query.search.as_deref(),
-            // Phase 1 additions - 8 more filters
-            query.max_hold_time,
-            query.start_date.as_deref(),
-            query.end_date.as_deref(),
-            query.max_incomplete_trades,
-            query.min_expectancy,
-            query.max_expectancy,
-            query.min_skill_ratio,
-            query.max_median_loss,
-            // Phase 2 additions - 6 more filters
-            query.min_median_roi,
-            query.max_median_roi,
-            query.min_avg_win,
-            query.min_median_profit,
-            query.min_token_win_rate,
-            query.max_token_win_rate,
-        )
-        .await
-        .map_err(|e| ApiError::Internal(format!("Failed to fetch results: {}", e)))?;
+
+    // Hybrid pagination strategy:
+    // - If cursor param is present and non-empty: use cursor pagination
+    // - If offset param is explicitly provided: use offset pagination (backward compat)
+    // - Otherwise (no params): use cursor pagination by default (better UX)
+    let use_cursor = query.cursor.as_ref().map(|s| !s.is_empty()).unwrap_or(false)
+        || (query.cursor.is_none() && query.offset.is_none());
+    let (summary_results, total_count, next_cursor, offset) = if use_cursor {
+        info!("⏱️  [PERF] get_all_results START - CURSOR pagination, limit: {}", limit);
+
+        // Use cursor-based pagination
+        let (results, next_cursor, total) = persistence_client
+            .get_all_pnl_results_summary_cursor(
+                query.cursor.as_deref(),
+                limit,
+                query.chain.as_deref(),
+                // All 22 server-side filters
+                query.min_pnl,
+                query.max_pnl,
+                query.min_win_rate,
+                query.max_win_rate,
+                query.min_hold_time,
+                query.min_unique_tokens,
+                query.min_active_days,
+                query.search.as_deref(),
+                query.max_hold_time,
+                query.start_date.as_deref(),
+                query.end_date.as_deref(),
+                query.max_incomplete_trades,
+                query.min_expectancy,
+                query.max_expectancy,
+                query.min_skill_ratio,
+                query.max_median_loss,
+                query.min_median_roi,
+                query.max_median_roi,
+                query.min_avg_win,
+                query.min_median_profit,
+                query.min_token_win_rate,
+                query.max_token_win_rate,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to fetch results with cursor: {}", e)))?;
+
+        (results, total, next_cursor, 0)  // offset is N/A for cursor pagination
+    } else {
+        let offset = query.offset.unwrap_or(0);
+        info!("⏱️  [PERF] get_all_results START - OFFSET pagination, offset: {}, limit: {}", offset, limit);
+
+        // Use offset-based pagination (legacy/fallback)
+        let (results, total) = persistence_client
+            .get_all_pnl_results_summary(
+                offset,
+                limit,
+                query.chain.as_deref(),
+                // All 22 server-side filters
+                query.min_pnl,
+                query.max_pnl,
+                query.min_win_rate,
+                query.max_win_rate,
+                query.min_hold_time,
+                query.min_unique_tokens,
+                query.min_active_days,
+                query.search.as_deref(),
+                query.max_hold_time,
+                query.start_date.as_deref(),
+                query.end_date.as_deref(),
+                query.max_incomplete_trades,
+                query.min_expectancy,
+                query.max_expectancy,
+                query.min_skill_ratio,
+                query.max_median_loss,
+                query.min_median_roi,
+                query.max_median_roi,
+                query.min_avg_win,
+                query.min_median_profit,
+                query.min_token_win_rate,
+                query.max_token_win_rate,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to fetch results: {}", e)))?;
+
+        (results, total, None, offset)
+    };
+
     info!("⏱️  [PERF] DB query completed: {} records in {}ms (22 server-side filters: 16 Phase 1 + 6 Phase 2)", summary_results.len(), query_start.elapsed().as_millis());
 
     // Get summary statistics
@@ -1033,7 +1082,8 @@ pub async fn get_all_results(
         total_count: total_count as u64,
         limit: limit as u32,
         offset: offset as u32,
-        has_more: offset + limit < total_count,
+        has_more: next_cursor.is_some() || (offset + limit < total_count),
+        next_cursor,
     };
 
     let summary_calc_start = std::time::Instant::now();

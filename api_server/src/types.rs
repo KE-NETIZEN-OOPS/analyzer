@@ -188,8 +188,10 @@ pub struct DiscoveredWalletSummary {
 pub struct PaginationInfo {
     pub total_count: u64,
     pub limit: u32,
-    pub offset: u32,
+    pub offset: u32,      // For offset-based pagination
     pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,  // For cursor-based pagination
 }
 
 /// Summary of all discovered wallets
@@ -371,8 +373,10 @@ pub struct DiscoveryCycleResponse {
 /// Query parameters for getting all P&L results
 #[derive(Debug, Deserialize)]
 pub struct AllResultsQuery {
-    // Pagination
-    pub offset: Option<usize>,
+    // Pagination (hybrid: cursor OR offset)
+    // Cursor takes priority if both are provided
+    pub cursor: Option<String>,  // Base64-encoded cursor for keyset pagination
+    pub offset: Option<usize>,    // Offset-based pagination (legacy/fallback)
     pub limit: Option<usize>,
 
     // Existing filters
