@@ -2260,6 +2260,7 @@ impl ZerionClient {
             swap_output_usd_value: None,
             timestamp: tx.attributes.mined_at,
             transaction_hash: tx.attributes.hash.clone(),
+            original_operation_type: Some(tx.attributes.operation_type.clone()),
         })
     }
 
@@ -2352,19 +2353,31 @@ impl ZerionClient {
             .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.as_str()))
             .collect();
 
-        symbols.len() >= 2
+        if symbols.len() >= 2 {
+            info!(
+                "H1 (Add Liquidity - Trade): Caught tx {} | Hash: {} | Transfers: {} | Tokens: {:?} | Original type: {}",
+                tx.id,
+                tx.attributes.hash,
+                transfers.len(),
+                symbols,
+                tx.attributes.operation_type
+            );
+            return true;
+        }
+        false
     }
 
-    /// Detect Liquidity Removal operations misclassified as "send" by Zerion API
+    /// Detect ADD LIQUIDITY operations classified as "send" by Zerion API
     ///
     /// Pattern:
     /// - operation_type == "send"
-    /// - 2+ transfers (liquidity removal involves multiple assets)
+    /// - 2+ transfers (add liquidity involves sending multiple assets to LP)
     /// - All transfers are "out" direction
     /// - 2+ different token symbols
     /// - Must have SOL/WSOL
-    /// - SOL amount is tiny (< 0.001) - indicates fee/dust, not real transfer
-    fn is_liquidity_removal_send(tx: &ZerionTransaction) -> bool {
+    /// - SOL amount is tiny (< 0.001) - indicates fee/dust, not primary transfer
+    /// Note: Zerion classifies ADD LIQUIDITY as "send" (sending tokens to LP pool)
+    fn is_add_liquidity_send(tx: &ZerionTransaction) -> bool {
         // Must be "send" operation
         if tx.attributes.operation_type != "send" {
             return false;
@@ -2411,17 +2424,29 @@ impl ZerionClient {
             is_sol && quantity < 0.001
         });
 
+        if has_tiny_sol {
+            info!(
+                "H2 (Add Liquidity - Send): Caught tx {} | Hash: {} | Transfers: {} | Tokens: {:?} | Original type: {}",
+                tx.id,
+                tx.attributes.hash,
+                transfers.len(),
+                symbols,
+                tx.attributes.operation_type
+            );
+        }
+
         has_tiny_sol
     }
 
-    /// Detect Liquidity Addition operations misclassified as "receive" by Zerion API
+    /// Detect REMOVE LIQUIDITY operations classified as "receive" by Zerion API
     ///
     /// Pattern:
     /// - operation_type == "receive"
     /// - Exactly 2 transfers
-    /// - Both transfers are "in" direction
-    /// - 2 different token symbols (any combination - not limited to SOL/WSOL)
-    fn is_liquidity_addition_receive(tx: &ZerionTransaction) -> bool {
+    /// - Both transfers are "in" direction (receiving both pool tokens back from LP)
+    /// - 2 different token symbols (e.g., ORE+USDC, SOL+TOKEN, etc.)
+    /// Note: Zerion classifies REMOVE LIQUIDITY as "receive" when you get pool tokens back
+    fn is_remove_liquidity_receive(tx: &ZerionTransaction) -> bool {
         // Must be "receive" operation
         if tx.attributes.operation_type != "receive" {
             return false;
@@ -2446,7 +2471,18 @@ impl ZerionClient {
             .collect();
 
         // Return true if we have exactly 2 different tokens
-        symbols.len() == 2
+        if symbols.len() == 2 {
+            info!(
+                "H3 (Remove Liquidity - Receive): Caught tx {} | Hash: {} | Transfers: {} | Tokens: {:?} | Original type: {}",
+                tx.id,
+                tx.attributes.hash,
+                transfers.len(),
+                symbols,
+                tx.attributes.operation_type
+            );
+            return true;
+        }
+        false
     }
 
     /// Detect Liquidity operations (add/remove) misclassified as "trade" by Zerion API
@@ -2508,7 +2544,19 @@ impl ZerionClient {
         if let (Some(in_tx), Some(out_tx)) = (in_transfer, out_transfer) {
             // Check if sender of "in" equals recipient of "out"
             // This indicates pool interaction (liquidity add/remove), not a trade
-            !in_tx.sender.is_empty() && in_tx.sender == out_tx.recipient
+            let is_match = !in_tx.sender.is_empty() && in_tx.sender == out_tx.recipient;
+
+            if is_match {
+                info!(
+                    "H4 (Liquidity Op - Trade, Same Counterparty): Caught tx {} | Hash: {} | Transfers: {} | Original type: {}",
+                    tx.id,
+                    tx.attributes.hash,
+                    transfers.len(),
+                    tx.attributes.operation_type
+                );
+            }
+
+            is_match
         } else {
             false
         }
@@ -2590,7 +2638,19 @@ impl ZerionClient {
         // CRITICAL CHECK: Are counterparties DIFFERENT?
         // Same counterparty = router/aggregator pattern (real trade)
         // Different counterparties = pool + fee addresses (liquidity op)
-        in_senders.is_disjoint(&out_recipients)
+        let is_match = in_senders.is_disjoint(&out_recipients);
+
+        if is_match {
+            info!(
+                "H5 (Liquidity Op - Trade, Different Counterparty): Caught tx {} | Hash: {} | Transfers: {} | Original type: {}",
+                tx.id,
+                tx.attributes.hash,
+                transfers.len(),
+                tx.attributes.operation_type
+            );
+        }
+
+        is_match
     }
 
     /// **Heuristic 6: Detect receive-from-self liquidity operations**
@@ -2611,8 +2671,20 @@ impl ZerionClient {
         // Receive from yourself (impossible in real p2p transfer)
         // Real receive: sent_from = sender's address (NOT your own)
         // Liquidity receive: sent_from = your address (contradiction!)
-        tx.attributes.operation_type == "receive"
-            && tx.attributes.sent_from == wallet_address
+        let is_match = tx.attributes.operation_type == "receive"
+            && tx.attributes.sent_from == wallet_address;
+
+        if is_match {
+            info!(
+                "H6 (Receive From Self): Caught tx {} | Hash: {} | Transfers: {} | Original type: {}",
+                tx.id,
+                tx.attributes.hash,
+                tx.attributes.transfers.len(),
+                tx.attributes.operation_type
+            );
+        }
+
+        is_match
     }
 
     /// **Heuristic 7: Detect multi-transfer liquidity sends**
@@ -2640,11 +2712,23 @@ impl ZerionClient {
         }
 
         // Check if one of the transfers is SOL/WSOL (protocol interaction marker)
-        tx.attributes.transfers.iter().any(|t| {
+        let has_sol = tx.attributes.transfers.iter().any(|t| {
             t.fungible_info.as_ref()
                 .map(|info| info.symbol == "SOL" || info.symbol == "WSOL")
                 .unwrap_or(false)
-        })
+        });
+
+        if has_sol {
+            info!(
+                "H7 (Multi-Transfer Liquidity Send): Caught tx {} | Hash: {} | Transfers: {} | Original type: {}",
+                tx.id,
+                tx.attributes.hash,
+                tx.attributes.transfers.len(),
+                tx.attributes.operation_type
+            );
+        }
+
+        has_sol
     }
 
     pub fn convert_to_financial_events(
@@ -2683,6 +2767,10 @@ impl ZerionClient {
             // - "Protocol Interactions" are labeled as "send" (should be "deposit")
             // - "Liquidity Removals" are labeled as "send" with 2 tokens out (should be "deposit")
             // - "Liquidity Additions" are labeled as "receive" with 2 tokens in (should be "deposit")
+            // HEURISTICS H1-H7 COMMENTED OUT FOR TESTING - H8 ($2 threshold) remains active in job_orchestrator
+            let effective_operation_type = tx.attributes.operation_type.as_str();
+
+            /* HEURISTICS DISABLED FOR TESTING
             let effective_operation_type = if Self::is_misclassified_add_liquidity(tx) {
                 info!(
                     "🔄 Reclassified tx {} (hash: {}) from 'trade' to 'deposit' (Add Liquidity detected: {} tokens sent to same pool)",
@@ -2701,13 +2789,13 @@ impl ZerionClient {
                     tx.id, tx.attributes.hash
                 );
                 "deposit"
-            } else if Self::is_liquidity_removal_send(tx) {
+            } else if Self::is_add_liquidity_send(tx) {
                 info!(
                     "🔄 Reclassified tx {} (hash: {}) from 'send' to 'deposit' (Liquidity Removal detected: 2 tokens out including SOL/WSOL)",
                     tx.id, tx.attributes.hash
                 );
                 "deposit"
-            } else if Self::is_liquidity_addition_receive(tx) {
+            } else if Self::is_remove_liquidity_receive(tx) {
                 info!(
                     "🔄 Reclassified tx {} (hash: {}) from 'receive' to 'deposit' (Liquidity Addition detected: 2 tokens in including SOL/WSOL)",
                     tx.id, tx.attributes.hash
@@ -2728,6 +2816,7 @@ impl ZerionClient {
             } else {
                 tx.attributes.operation_type.as_str()
             };
+            */
 
             // Process based on effective (reclassified) operation type
             match effective_operation_type {
@@ -2860,10 +2949,19 @@ impl ZerionClient {
                 "deposit" => {
                     // Deposit transactions (including reclassified Add Liquidity and Protocol Interactions)
                     // have no P&L impact - they're one-sided movements to protocols/pools
-                    debug!(
-                        "⏭️ Skipping deposit transaction {} (hash: {}) - no P&L impact",
-                        tx.id, tx.attributes.hash
+
+                    // TODO: REMOVE AFTER DEBUGGING - Enhanced verbose logging for deposit skips
+                    let transfer_symbols: Vec<String> = tx.attributes.transfers.iter()
+                        .filter_map(|t| t.fungible_info.as_ref().map(|f| f.symbol.clone()))
+                        .collect();
+                    info!(
+                        "⏭️  [DEBUG] Skipping DEPOSIT: Hash {} | Transfers: {} | Tokens: [{}] | Original type: {}",
+                        tx.attributes.hash,
+                        tx.attributes.transfers.len(),
+                        transfer_symbols.join(", "),
+                        tx.attributes.operation_type
                     );
+
                     skipped_count += 1;
                 }
                 _ => {
@@ -3088,9 +3186,16 @@ impl ZerionClient {
             (None, None) => {
                 // Both price and value are null - skip this transfer
                 // extract_skipped_transactions() will identify it from raw data for BirdEye enrichment
+                // TODO: REMOVE AFTER DEBUGGING - Enhanced verbose logging for NULL transfers
                 info!(
-                    "⚠️  Skipping transfer with NULL price/value: {} ({}) in tx {} - tx_hash: {} (will be enriched by BirdEye)",
-                    fungible_info.symbol, mint_address, tx.id, tx.attributes.hash
+                    "⚠️  [DEBUG] Skipping NULL transfer: {} ({}) | TX: {} | Hash: {} | Direction: {:?} | Qty: {:?} | Operation: {} (will be enriched by BirdEye)",
+                    fungible_info.symbol,
+                    mint_address,
+                    tx.id,
+                    tx.attributes.hash,
+                    transfer.direction,
+                    transfer.quantity.float,
+                    tx.attributes.operation_type
                 );
                 return None;
             }
@@ -3113,6 +3218,7 @@ impl ZerionClient {
             swap_output_usd_value: None,
             timestamp: tx.attributes.mined_at,
             transaction_hash: tx.attributes.hash.clone(),
+            original_operation_type: Some(tx.attributes.operation_type.clone()),
         })
     }
 
@@ -3131,6 +3237,10 @@ impl ZerionClient {
         let mut receives_filtered = 0usize;
 
         for tx in transactions {
+            // === HEURISTICS H1-H7 COMMENTED OUT FOR TESTING ===
+            // H8 ($2 threshold) remains active in job_orchestrator
+
+            /* HEURISTICS DISABLED FOR TESTING
             // === CRITICAL: Apply same reclassification as convert_to_financial_events ===
             // Skip transactions that would be reclassified as "deposit" (add liquidity, protocol interactions, liquidity removals/additions)
             // These should NOT be enriched because they have no P&L impact
@@ -3155,14 +3265,14 @@ impl ZerionClient {
                 );
                 continue;
             }
-            if Self::is_liquidity_removal_send(tx) {
+            if Self::is_add_liquidity_send(tx) {
                 debug!(
                     "⏭️ Skipping liquidity-removal tx {} in extract_skipped_transaction_info (no P&L impact)",
                     tx.attributes.hash
                 );
                 continue;
             }
-            if Self::is_liquidity_addition_receive(tx) {
+            if Self::is_remove_liquidity_receive(tx) {
                 debug!(
                     "⏭️ Skipping liquidity-addition tx {} in extract_skipped_transaction_info (no P&L impact)",
                     tx.attributes.hash
@@ -3183,6 +3293,7 @@ impl ZerionClient {
                 );
                 continue;
             }
+            */
 
             // Only process trade, send, and receive types
             if !matches!(
@@ -3318,9 +3429,15 @@ impl ZerionClient {
                         other_transfers_in_tx: other_transfers,
                     };
 
+                    // TODO: REMOVE AFTER DEBUGGING - Enhanced verbose logging for enrichment identification
                     info!(
-                        "📋 Identified skipped transaction for enrichment: {} {} ({}) {}",
-                        skip_info.token_symbol, skip_info.token_mint, skip_info.tx_hash,
+                        "📋 [DEBUG] Identified for enrichment: {} {} | Hash: {} | Event Type: {:?} | Amount: {} | Timestamp: {} {}",
+                        skip_info.token_symbol,
+                        skip_info.token_mint,
+                        skip_info.tx_hash,
+                        skip_info.event_type,
+                        skip_info.token_amount,
+                        skip_info.timestamp,
                         if is_multi_hop { "[MULTI-HOP]" } else { "" }
                     );
 

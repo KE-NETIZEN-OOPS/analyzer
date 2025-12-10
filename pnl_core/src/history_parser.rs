@@ -334,6 +334,7 @@ impl HistoryTransactionParser {
             swap_output_usd_value: None,
             timestamp,
             transaction_hash: transaction_hash.to_string(),
+            original_operation_type: None,
         })
     }
 

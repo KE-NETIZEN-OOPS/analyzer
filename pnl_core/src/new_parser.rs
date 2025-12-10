@@ -91,6 +91,13 @@ pub struct NewFinancialEvent {
 
     /// Transaction hash
     pub transaction_hash: String,
+
+    /// Original Zerion operation_type (e.g., "send", "trade", "receive")
+    /// Used ONLY for H8 filtering to distinguish trades from transfers
+    /// Trade → SELL should be filtered, Send → SELL should NOT be filtered
+    /// Not serialized/stored - only needed during processing pipeline
+    #[serde(skip)]
+    pub original_operation_type: Option<String>,
 }
 
 /// Default chain_id for backward compatibility with old data
@@ -384,6 +391,7 @@ impl NewTransactionParser {
             swap_output_usd_value: None,
             timestamp: params.timestamp,
             transaction_hash: params.transaction_hash.to_string(),
+            original_operation_type: None,
         })
     }
 

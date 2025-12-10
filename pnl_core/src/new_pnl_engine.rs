@@ -1252,6 +1252,7 @@ impl NewPnLEngine {
                         swap_output_token: None,
                         swap_output_quantity: None,
                         swap_output_usd_value: None,
+                        original_operation_type: buy_event.original_operation_type.clone(),
                     };
 
                     // Create matched sell portion (only the matched quantity)
@@ -1274,6 +1275,7 @@ impl NewPnLEngine {
                         swap_output_token: remaining_sell_event.swap_output_token.clone(),
                         swap_output_quantity: proportional_swap_output_quantity,
                         swap_output_usd_value: proportional_swap_output_value,
+                        original_operation_type: remaining_sell_event.original_operation_type.clone(),
                     };
 
                     matched_trades.push(MatchedTrade {
@@ -1408,6 +1410,7 @@ impl NewPnLEngine {
                         swap_output_quantity: None,
                         swap_output_usd_value: None,
                         chain_id: remaining_sell_event.chain_id.clone(),
+                        original_operation_type: None,
                     };
 
                     // Add to remaining receives and consume immediately

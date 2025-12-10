@@ -1243,6 +1243,180 @@ impl JobOrchestrator {
         result
     }
 
+    /// Heuristic 8 - Stage 1: Filter transactions with stable OUT <= $2 (BEFORE enrichment)
+    ///
+    /// This catches transactions that already have USD values populated in Zerion data.
+    /// Filters entire transactions where OUT-side stable coins (SOL/WSOL/USDC/USDT) have value <= $2.
+    /// Transactions with NULL values are kept for Stage 2 filtering after enrichment.
+    /// Uses token addresses (more reliable than symbols) from pnl_core::currency_utils
+    fn filter_sub_2_dollar_transactions_stage1(
+        transactions: Vec<zerion_client::ZerionTransaction>,
+    ) -> Vec<zerion_client::ZerionTransaction> {
+        let initial_count = transactions.len();
+
+        let filtered_transactions: Vec<_> = transactions
+            .into_iter()
+            .filter(|tx| {
+                // Only check "trade" type transactions
+                if tx.attributes.operation_type != "trade" {
+                    return true; // Keep non-trade
+                }
+
+                // Check all OUT-side transfers for stable coins
+                for transfer in &tx.attributes.transfers {
+                    if transfer.direction == "out" {
+                        // Check if this is a stable coin using token address
+                        if let Some(fungible_info) = &transfer.fungible_info {
+                            // Get token address from implementations (Zerion's format)
+                            if let Some(implementation) = fungible_info.implementations.first() {
+                                if let Some(token_address) = &implementation.address {
+                                    // Use pnl_core's is_exchange_currency_address (covers SOL/WSOL/USDC/USDT)
+                                    if pnl_core::currency_utils::is_exchange_currency_address(token_address) {
+                                        // Check value
+                                        if let Some(value) = transfer.value {
+                                            if value > 0.0 && value <= 2.0 {
+                                                info!(
+                                                    "[H8 STAGE 1] TX: {} | {} OUT: ${:.6} | Token: {} | FILTERED",
+                                                    tx.attributes.hash,
+                                                    fungible_info.symbol,
+                                                    value,
+                                                    token_address
+                                                );
+                                                return false; // FILTER OUT
+                                            }
+                                        }
+                                        // If value is NULL, keep for Stage 2 (after enrichment)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                true // Keep transaction
+            })
+            .collect();
+
+        let filtered_count = initial_count - filtered_transactions.len();
+
+        if filtered_count > 0 {
+            info!(
+                "[H8 STAGE 1 SUMMARY] Filtered {} transactions with stable OUT <= $2 | {} -> {} remaining",
+                filtered_count,
+                initial_count,
+                filtered_transactions.len()
+            );
+        }
+
+        filtered_transactions
+    }
+
+    /// Heuristic 8 - Stage 2: Filter events where enrichment populated NULL values and stable OUT <= $2
+    ///
+    /// This catches transactions that had NULL values in Stage 1.
+    /// This filtering happens AFTER BirdEye enrichment populates missing USD values.
+    /// Pattern: Liquidity operations typically involve tiny SOL/WSOL/stablecoin amounts (<= $2).
+    fn filter_sub_2_dollar_liquidity_operations(
+        events: Vec<pnl_core::NewFinancialEvent>,
+    ) -> Vec<pnl_core::NewFinancialEvent> {
+        use std::collections::{HashMap, HashSet};
+
+        if events.is_empty() {
+            return events;
+        }
+
+        // Group events by transaction hash
+        let mut events_by_tx: HashMap<String, Vec<&pnl_core::NewFinancialEvent>> = HashMap::new();
+        for event in &events {
+            events_by_tx
+                .entry(event.transaction_hash.clone())
+                .or_insert_with(Vec::new)
+                .push(event);
+        }
+
+        let mut filtered_tx_hashes = HashSet::new();
+
+        // Check each transaction
+        for (tx_hash, tx_events) in &events_by_tx {
+            // Calculate total OUT-side stable value for BUY transactions
+            let mut total_stable_out: f64 = 0.0;
+            let mut has_buy_events = false;
+
+            for event in tx_events {
+                if event.event_type == pnl_core::NewEventType::Buy {
+                    has_buy_events = true;
+
+                    // Sum swap_input_usd_value (this is the stable OUT for BUY)
+                    if let Some(swap_input) = event.swap_input_usd_value {
+                        total_stable_out += swap_input.to_f64().unwrap_or(0.0);
+                    }
+                }
+            }
+
+            // Filter if BUY transaction with total stable OUT <= $2
+            if has_buy_events && total_stable_out > 0.0 && total_stable_out <= 2.0 {
+                filtered_tx_hashes.insert(tx_hash.clone());
+                info!(
+                    "[H8 STAGE 2] TX: {} | Total Stable OUT: ${:.6} | {} events filtered",
+                    tx_hash,
+                    total_stable_out,
+                    tx_events.len()
+                );
+            }
+
+            // Also check standalone SELL transactions (but ONLY from trades, NOT from sends)
+            if !has_buy_events {
+                for event in tx_events {
+                    if event.event_type == pnl_core::NewEventType::Sell {
+                        // Only filter if this was originally a TRADE, not a SEND (withdrawal)
+                        let is_trade = event.original_operation_type.as_deref() == Some("trade");
+
+                        if is_trade {
+                            let usd_value = event.usd_value.to_f64().unwrap_or(0.0);
+                            if usd_value > 0.0 && usd_value <= 2.0 {
+                                filtered_tx_hashes.insert(tx_hash.clone());
+                                info!(
+                                    "[H8 STAGE 2] TX: {} | Standalone SELL ${:.6} (trade) | FILTERED",
+                                    tx_hash,
+                                    usd_value
+                                );
+                                break;
+                            }
+                        } else {
+                            // Log that we're skipping a send operation
+                            debug!(
+                                "[H8 STAGE 2] TX: {} | Standalone SELL ${:.6} (send) | SKIPPED (withdrawal)",
+                                tx_hash,
+                                event.usd_value.to_f64().unwrap_or(0.0)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Filter out all events from filtered transactions
+        let initial_event_count = events.len();
+        let filtered_events: Vec<pnl_core::NewFinancialEvent> = events
+            .into_iter()
+            .filter(|event| !filtered_tx_hashes.contains(&event.transaction_hash))
+            .collect();
+
+        let filtered_event_count = initial_event_count - filtered_events.len();
+
+        if filtered_event_count > 0 {
+            info!(
+                "[H8 STAGE 2 SUMMARY] Filtered {} transactions containing {} events | {} -> {} events remaining",
+                filtered_tx_hashes.len(),
+                filtered_event_count,
+                initial_event_count,
+                filtered_events.len()
+            );
+        }
+
+        filtered_events
+    }
+
 
     /// Process a single wallet using Zerion transaction data + Zerion current portfolio
     /// Returns (PortfolioPnLResult, incomplete_trades_count)
@@ -1371,6 +1545,10 @@ impl JobOrchestrator {
             OrchestratorError::Config("Zerion client not initialized".to_string())
         })?;
 
+        // Stage 1: Filter transactions with known stable OUT <= $2 (BEFORE enrichment)
+        info!("🔍 Stage 1: Filtering transactions with stable OUT <= $2 (before enrichment)...");
+        let zerion_transactions = Self::filter_sub_2_dollar_transactions_stage1(zerion_transactions);
+
         // Step 1: Convert Zerion transactions to financial events
         let conversion_result =
             zerion_client.convert_to_financial_events(&zerion_transactions, wallet_address);
@@ -1431,6 +1609,20 @@ impl JobOrchestrator {
                         if !unique_enriched_events.is_empty() {
                             info!("➕ Adding {} unique enriched events (filtered {} duplicates from implicit pricing)",
                                 unique_enriched_events.len(), duplicates_filtered);
+
+                            // TODO: REMOVE AFTER DEBUGGING - Log each enriched event details
+                            for event in &unique_enriched_events {
+                                info!(
+                                    "📊 [DEBUG] Enriched event: {} {} | Type: {:?} | Hash: {} | USD Value: ${} | Swap Input: ${}",
+                                    event.quantity,
+                                    event.token_symbol,
+                                    event.event_type,
+                                    &event.transaction_hash[0..12],
+                                    event.usd_value,
+                                    event.swap_input_usd_value.map(|v| v.to_string()).unwrap_or("N/A".to_string())
+                                );
+                            }
+
                             financial_events.extend(unique_enriched_events);
                             info!("📊 Total financial events after enrichment: {}", financial_events.len());
                         } else {
@@ -1449,6 +1641,10 @@ impl JobOrchestrator {
                 }
             }
         }
+
+        // Stage 2: Filter transactions enriched with NULL values (AFTER enrichment)
+        info!("🔍 Stage 2: Filtering enriched transactions with stable OUT <= $2...");
+        financial_events = Self::filter_sub_2_dollar_liquidity_operations(financial_events);
 
         if financial_events.is_empty() {
             warn!(
@@ -2260,6 +2456,7 @@ impl JobOrchestrator {
                         swap_output_usd_value: None,
                         timestamp: skip_info.timestamp,
                         transaction_hash: skip_info.tx_hash.clone(),
+                        original_operation_type: None,
                     };
 
                     debug!("✨ Enriched event: {} {} @ ${} = ${} (tx: {})",
