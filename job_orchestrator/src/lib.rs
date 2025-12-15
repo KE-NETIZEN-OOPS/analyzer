@@ -1243,6 +1243,43 @@ impl JobOrchestrator {
         result
     }
 
+    /// Reclassify malformed trades before H8 Stage 1 filtering
+    /// - Trade with ONLY OUT (no IN) → Reclassify as "send"
+    /// - Trade with ONLY IN (no OUT) → Reclassify as "receive"
+    ///
+    /// This prevents data loss from Zerion misclassification while ensuring correct P&L treatment.
+    /// Send/receive operations intentionally skip H8 filters (both Stage 1 and Stage 2).
+    fn reclassify_malformed_trades(
+        transactions: Vec<zerion_client::ZerionTransaction>,
+    ) -> Vec<zerion_client::ZerionTransaction> {
+        transactions
+            .into_iter()
+            .map(|mut tx| {
+                if tx.attributes.operation_type == "trade" {
+                    let has_in = tx.attributes.transfers.iter().any(|t| t.direction == "in");
+                    let has_out = tx.attributes.transfers.iter().any(|t| t.direction == "out");
+
+                    if !has_in && has_out {
+                        // Trade with ONLY OUT → Reclassify as "send"
+                        info!(
+                            "[RECLASSIFY] TX: {} | Trade with ONLY outs (no ins) → Reclassified to 'send'",
+                            tx.attributes.hash
+                        );
+                        tx.attributes.operation_type = "send".to_string();
+                    } else if has_in && !has_out {
+                        // Trade with ONLY IN → Reclassify as "receive"
+                        info!(
+                            "[RECLASSIFY] TX: {} | Trade with ONLY ins (no outs) → Reclassified to 'receive'",
+                            tx.attributes.hash
+                        );
+                        tx.attributes.operation_type = "receive".to_string();
+                    }
+                }
+                tx
+            })
+            .collect()
+    }
+
     /// Heuristic 8 - Stage 1: Filter transactions with stable OUT <= $2 (BEFORE enrichment)
     ///
     /// This catches transactions that already have USD values populated in Zerion data.
@@ -1262,35 +1299,69 @@ impl JobOrchestrator {
                     return true; // Keep non-trade
                 }
 
-                // Check all OUT-side transfers for stable coins
+                // Initialize tracking variables
+                let mut total_stable_out: f64 = 0.0;
+                let mut has_null_value = false;
+                let mut stable_out_count = 0;
+
+                // Pass 1: Collect data from ALL transfers
                 for transfer in &tx.attributes.transfers {
+                    // Accumulate stable OUT transfers
                     if transfer.direction == "out" {
-                        // Check if this is a stable coin using token address
                         if let Some(fungible_info) = &transfer.fungible_info {
-                            // Get token address from implementations (Zerion's format)
                             if let Some(implementation) = fungible_info.implementations.first() {
                                 if let Some(token_address) = &implementation.address {
-                                    // Use pnl_core's is_exchange_currency_address (covers SOL/WSOL/USDC/USDT)
                                     if pnl_core::currency_utils::is_exchange_currency_address(token_address) {
-                                        // Check value
-                                        if let Some(value) = transfer.value {
-                                            if value > 0.0 && value <= 2.0 {
-                                                info!(
-                                                    "[H8 STAGE 1] TX: {} | {} OUT: ${:.6} | Token: {} | FILTERED",
-                                                    tx.attributes.hash,
-                                                    fungible_info.symbol,
-                                                    value,
-                                                    token_address
-                                                );
-                                                return false; // FILTER OUT
+                                        stable_out_count += 1;
+
+                                        match transfer.value {
+                                            Some(value) => {
+                                                if value > 0.0 {
+                                                    total_stable_out += value;  // ACCUMULATE
+                                                }
+                                            },
+                                            None => {
+                                                has_null_value = true;  // Track NULL
                                             }
                                         }
-                                        // If value is NULL, keep for Stage 2 (after enrichment)
                                     }
                                 }
                             }
                         }
                     }
+                }
+
+                // Pass 2: Apply filtering logic AFTER seeing all transfers
+
+                // CONDITION 1: Handle NULL values (be conservative)
+                if has_null_value {
+                    debug!(
+                        "[H8 STAGE 1] TX: {} | Has NULL stable OUT values ({} transfers), skipping to Stage 2 for enrichment",
+                        tx.attributes.hash,
+                        stable_out_count
+                    );
+                    return true; // KEEP for Stage 2
+                }
+
+                // CONDITION 2: Cumulative stable OUT check
+                // Filter micro-liquidity operations (total stable OUT <= $2)
+                if total_stable_out > 0.0 && total_stable_out <= 2.0 {
+                    info!(
+                        "[H8 STAGE 1] TX: {} | Total Stable OUT: ${:.6} ({} transfers) | FILTERED (cumulative <= $2)",
+                        tx.attributes.hash,
+                        total_stable_out,
+                        stable_out_count
+                    );
+                    return false;  // FILTER
+                }
+
+                // KEEP: Large transaction or legitimate trade
+                if total_stable_out > 2.0 {
+                    debug!(
+                        "[H8 STAGE 1] TX: {} | Total Stable OUT: ${:.6} > $2, keeping as legitimate trade",
+                        tx.attributes.hash,
+                        total_stable_out
+                    );
                 }
 
                 true // Keep transaction
@@ -1544,6 +1615,10 @@ impl JobOrchestrator {
         let zerion_client = self.zerion_client.as_ref().ok_or_else(|| {
             OrchestratorError::Config("Zerion client not initialized".to_string())
         })?;
+
+        // NEW: Reclassify malformed trades BEFORE H8 Stage 1 filtering
+        info!("🔄 Reclassifying malformed trades (trade with only IN/OUT)...");
+        let zerion_transactions = Self::reclassify_malformed_trades(zerion_transactions);
 
         // Stage 1: Filter transactions with known stable OUT <= $2 (BEFORE enrichment)
         info!("🔍 Stage 1: Filtering transactions with stable OUT <= $2 (before enrichment)...");

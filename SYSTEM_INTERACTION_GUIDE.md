@@ -287,6 +287,59 @@ curl -s http://localhost:8080/api/pnl/batch/results/YOUR_JOB_ID_HERE/traders | j
 curl -s http://localhost:8080/api/pnl/batch/results/YOUR_JOB_ID_HERE/export.csv > batch_results.csv
 ```
 
+### Filter Batch Results by Specific Token
+
+After getting batch results, you can filter for specific tokens using jq:
+
+#### Filter by Token Symbol
+```bash
+curl -s "http://localhost:8080/api/pnl/batch/results/YOUR_JOB_ID" | \
+  jq '.data.results["WALLET_ADDRESS"].pnl_report.token_results[] |
+      select(.token_symbol == "SYMBOL")'
+```
+
+#### Filter by Token Address
+```bash
+curl -s "http://localhost:8080/api/pnl/batch/results/YOUR_JOB_ID" | \
+  jq '.data.results["WALLET_ADDRESS"].pnl_report.token_results[] |
+      select(.token_address == "TOKEN_ADDRESS")'
+```
+
+#### Get Formatted Token Summary
+```bash
+curl -s "http://localhost:8080/api/pnl/batch/results/YOUR_JOB_ID" | \
+  jq '.data.results["WALLET_ADDRESS"].pnl_report.token_results[] |
+      select(.token_symbol == "SYMBOL") |
+      {
+        symbol: .token_symbol,
+        total_pnl: .total_pnl_usd,
+        realized_pnl: .total_realized_pnl_usd,
+        unrealized_pnl: .total_unrealized_pnl_usd,
+        total_invested: .total_invested_usd,
+        total_returned: .total_returned_usd,
+        total_trades: .total_trades,
+        win_rate: .win_rate_percentage
+      }'
+```
+
+#### Real Examples
+
+**Get KICK token results:**
+```bash
+curl -s "http://localhost:8080/api/pnl/batch/results/b446c2a4-130e-44aa-964f-7cd291c3ef9a" | \
+  jq '.data.results["6BxJCNh25HRvpby4TDJb5zV8uYqssiLmB2E6AUPXV25G"].pnl_report.token_results[] |
+      select(.token_symbol == "KICK") |
+      {symbol, total_pnl: .total_pnl_usd, total_invested: .total_invested_usd,
+       total_returned: .total_returned_usd, trades: .total_trades, win_rate: .win_rate_percentage}'
+```
+
+**Get token by address:**
+```bash
+curl -s "http://localhost:8080/api/pnl/batch/results/YOUR_JOB_ID" | \
+  jq '.data.results["WALLET_ADDRESS"].pnl_report.token_results[] |
+      select(.token_address == "4NGbC4RRrUjS78ooSN53Up7gSg4dGrj6F6dxpMWHbonk")'
+```
+
 ---
 
 ## 5. Results Retrieval

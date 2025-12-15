@@ -1920,6 +1920,7 @@ impl ZerionClient {
                                     })
                                     .collect();
 
+                                // Store context for multihop swap (3+ unique assets)
                                 if !all_transfer_summaries.is_empty() {
                                     let context = MultiHopSwapContext {
                                         tx_hash: tx.attributes.hash.clone(),
@@ -1932,9 +1933,10 @@ impl ZerionClient {
                                     multi_hop_contexts.insert(tx.attributes.hash.clone(), context);
 
                                     info!(
-                                        "🔄 Stored multi-hop context for tx {} ({} transfers, BUY event needs enrichment)",
+                                        "🔄 Stored multi-hop context for tx {} ({} transfers, {} unique tokens)",
                                         tx.attributes.hash,
-                                        trade_pair.in_transfers.len() + trade_pair.out_transfers.len()
+                                        trade_pair.in_transfers.len() + trade_pair.out_transfers.len(),
+                                        unique_assets.len()
                                     );
                                 }
                             }
